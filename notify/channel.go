@@ -38,9 +38,9 @@ type Channel interface {
 	DefaultRatePerMin() int
 	// SecretKeys returns the config keys that are credentials. The API masks these
 	// values on readback, and a masked value on update keeps the stored original.
-	// Only the implementation itself knows which fields are credentials (for WeCom
-	// the entire Webhook address is a credential, while for DingTalk only the
-	// secret inside it is), so this knowledge must come from the channel, not be
+	// Only the implementation itself knows which fields are credentials (for a generic
+	// webhook the entire target URL is a credential, while for Telegram only the
+	// bot token is), so this knowledge must come from the channel, not be
 	// guessed by upper layers.
 	SecretKeys() []string
 	// DestinationKeys returns the config keys that decide "where messages go".
@@ -59,9 +59,6 @@ type Channel interface {
 // newly added channel surfaces omissions at compile time rather than via runtime
 // side effects.
 var registry = map[string]Channel{
-	KindDingTalk: dingTalkChannel{},
-	KindFeishu:   feishuChannel{},
-	KindWeCom:    weComChannel{},
 	KindWebhook:  webhookChannel{},
 	KindTelegram: telegramChannel{},
 	KindEmail:    emailChannel{},

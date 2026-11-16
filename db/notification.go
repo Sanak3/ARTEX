@@ -142,7 +142,7 @@ func (d *DB) SaveNotificationChannel(ctx context.Context, c *NotificationChannel
 	// This used to be `if c.RatePerMin <= 0 { c.RatePerMin = default }`, meant as "give a
 	// safe default when unspecified", but that also swallowed "explicitly set to 0" — the docs,
 	// the UI hint, and takeTokens all interpret 0 as unlimited, while this layer alone silently
-	// changed it to 20 (DingTalk/WeCom/Telegram) or 100 (Feishu). Operators thought they had
+	// changed it to 20 (Telegram default). Operators thought they had
 	// lifted the limit while actually being capped at 20/min with no hint at all.
 	//
 	// Only the caller knows the difference between "unspecified" and "explicit 0" (field absent

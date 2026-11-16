@@ -31,8 +31,8 @@ import (
 // per channel and asserts the credential cannot be found in the error text.
 
 // credentialCases covers every channel shape where "the credential is in the
-// URL": DingTalk/WeCom in the query, Feishu in the last path segment, Telegram
-// in the middle of the path.
+// URL": webhook tokens in the query or the last path segment, Telegram in the
+// middle of the path.
 var credentialCases = []struct {
 	name   string
 	ch     Channel
@@ -40,21 +40,15 @@ var credentialCases = []struct {
 	secret string
 }{
 	{
-		name:   "DingTalk access_token in query",
-		ch:     dingTalkChannel{},
-		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/robot/send?access_token=" + leakProbeToken},
+		name:   "webhook token in query",
+		ch:     webhookChannel{},
+		cfg:    map[string]any{"url": "http://127.0.0.1:1/hook?token=" + leakProbeToken},
 		secret: leakProbeToken,
 	},
 	{
-		name:   "WeCom key in query",
-		ch:     weComChannel{},
-		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/cgi-bin/webhook/send?key=" + leakProbeToken},
-		secret: leakProbeToken,
-	},
-	{
-		name:   "Feishu hook id in last path segment",
-		ch:     feishuChannel{},
-		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/open-apis/bot/v2/hook/" + leakProbeToken},
+		name:   "webhook token in last path segment",
+		ch:     webhookChannel{},
+		cfg:    map[string]any{"url": "http://127.0.0.1:1/hooks/" + leakProbeToken},
 		secret: leakProbeToken,
 	},
 	{
@@ -64,9 +58,9 @@ var credentialCases = []struct {
 		secret: leakProbeToken,
 	},
 	{
-		name:   "DingTalk signing secret",
-		ch:     dingTalkChannel{},
-		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/robot/send", "secret": leakProbeToken},
+		name:   "webhook credential in custom header",
+		ch:     webhookChannel{},
+		cfg:    map[string]any{"url": "http://127.0.0.1:1/hook", "headers": map[string]any{"Authorization": "Bearer " + leakProbeToken}},
 		secret: leakProbeToken,
 	},
 }
@@ -103,9 +97,6 @@ func TestChannelErrorsNeverLeakCredentialsInPermanentPath(t *testing.T) {
 	}{
 		// Address carries a credential but is malformed → exercises the
 		// validateHTTPURL / url.Parse branch.
-		{"DingTalk address malformed", dingTalkChannel{}, map[string]any{"webhook": "file:///" + leakProbeToken}},
-		{"WeCom address malformed", weComChannel{}, map[string]any{"webhook": "gopher://" + leakProbeToken}},
-		{"Feishu address malformed", feishuChannel{}, map[string]any{"webhook": "ftp://" + leakProbeToken + "/hook"}},
 		{"Telegram API address malformed", telegramChannel{}, map[string]any{"bot_token": "tok", "chat_id": "1", "base_url": "file://" + leakProbeToken}},
 		{"generic webhook address malformed", webhookChannel{}, map[string]any{"url": "javascript:" + leakProbeToken}},
 	}
@@ -129,11 +120,11 @@ func assertNoSecret(t *testing.T, text, secret string) {
 
 func TestRedactRequestTargetKeepsOnlySchemeAndHost(t *testing.T) {
 	cases := map[string]string{
-		"https://oapi.dingtalk.com/robot/send?access_token=S1":    "https://oapi.dingtalk.com/…",
-		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=S2": "https://qyapi.weixin.qq.com/…",
-		"https://open.feishu.cn/open-apis/bot/v2/hook/S3":         "https://open.feishu.cn/…",
-		"https://api.telegram.org/botS4/sendMessage":              "https://api.telegram.org/…",
-		"http://10.0.0.5:8080/hook":                               "http://10.0.0.5:8080/…",
+		"https://hooks.example.com/robot/send?access_token=S1": "https://hooks.example.com/…",
+		"https://chat.example.net/cgi-bin/send?key=S2":         "https://chat.example.net/…",
+		"https://bots.example.org/v2/hook/S3":                  "https://bots.example.org/…",
+		"https://api.telegram.org/botS4/sendMessage":           "https://api.telegram.org/…",
+		"http://10.0.0.5:8080/hook":                            "http://10.0.0.5:8080/…",
 	}
 	for in, want := range cases {
 		got := redactRequestTarget(in)
@@ -214,8 +205,8 @@ func TestCrossHostRedirectRefused(t *testing.T) {
 	}))
 	defer redirector.Close()
 
-	_, err := (dingTalkChannel{}).Send(context.Background(),
-		map[string]any{"webhook": redirector.URL + "/robot/send?access_token=" + leakProbeToken},
+	_, err := (webhookChannel{}).Send(context.Background(),
+		map[string]any{"url": redirector.URL + "/robot/send?access_token=" + leakProbeToken},
 		Message{Items: []Item{{Severity: "high"}}})
 	if err == nil {
 		t.Fatal("cross-host redirects should be refused")
@@ -240,8 +231,8 @@ func TestSameHostRedirectAllowed(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := (dingTalkChannel{}).Send(context.Background(),
-		map[string]any{"webhook": srv.URL + "/robot/send"},
+	if _, err := (webhookChannel{}).Send(context.Background(),
+		map[string]any{"url": srv.URL + "/robot/send"},
 		Message{Items: []Item{{Severity: "high"}}}); err != nil {
 		t.Fatalf("same-host redirects should not be refused: %v", err)
 	}

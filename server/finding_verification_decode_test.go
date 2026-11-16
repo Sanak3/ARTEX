@@ -59,7 +59,10 @@ func decodeSnapshot(t *testing.T, respHead string, raw []byte) (*evidence.Store,
 }
 
 func TestDecodeEvidenceBodyGzipQuoteFound(t *testing.T) {
-	raw := gzipBody(t, []byte(decodeHTML))
+	// Repeating the HTML fixture guarantees enough redundancy for DEFLATE to
+	// emit a compressed Huffman/LZ77 block instead of an uncompressed stored block.
+	want := strings.Repeat(decodeHTML, 4)
+	raw := gzipBody(t, []byte(want))
 	if strings.Contains(string(raw), "admin") {
 		t.Fatal("fixture is not compressed")
 	}
@@ -67,8 +70,8 @@ func TestDecodeEvidenceBodyGzipQuoteFound(t *testing.T) {
 	if err != nil || truncated {
 		t.Fatalf("decode: truncated=%v err=%v", truncated, err)
 	}
-	if string(out) != decodeHTML {
-		t.Fatalf("decoded %q, want %q", out, decodeHTML)
+	if string(out) != want {
+		t.Fatalf("decoded %q, want %q", out, want)
 	}
 	if !strings.Contains(normalizeEvidenceText(string(out)), normalizeEvidenceText(decodeQuote)) {
 		t.Fatalf("quote %q not found in decoded body", decodeQuote)

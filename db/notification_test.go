@@ -34,7 +34,7 @@ func newTestChannel(t *testing.T, d *DB, kind, mode string, filter string) *Noti
 		Name:       "test-channel-" + t.Name(),
 		Kind:       kind,
 		Mode:       mode,
-		Config:     json.RawMessage(`{"webhook":"https://example.com/hook"}`),
+		Config:     json.RawMessage(`{"url":"https://example.com/hook"}`),
 		Filter:     json.RawMessage(filter),
 		RatePerMin: 100,
 	}
@@ -154,9 +154,9 @@ func TestFanOutRoutesEventsByFilter(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 
-	all := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	onlyCritical := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"min_severity":"critical"}`)
-	sqlOnly := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["SQL"]}`)
+	all := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
+	onlyCritical := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{"min_severity":"critical"}`)
+	sqlOnly := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{"vulnclass_include":["SQL"]}`)
 
 	highSQL := addTestEvent(t, d, notify.EventFindingCreated, 1001, notify.Snapshot{Severity: "high", VulnClass: "SQL injection"})
 	lowXSS := addTestEvent(t, d, notify.EventFindingCreated, 1002, notify.Snapshot{Severity: "low", VulnClass: "XSS"})
@@ -208,7 +208,7 @@ func TestFanOutRoutesEventsByFilter(t *testing.T) {
 func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	pick := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["never-matching-class"]}`)
+	pick := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{"vulnclass_include":["never-matching-class"]}`)
 	_ = pick
 
 	ev := addTestEvent(t, d, notify.EventFindingCreated, 2001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
@@ -232,8 +232,8 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 
-	realtime := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
+	realtime := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
+	digest := newTestChannel(t, d, notify.KindWebhook, NotifyModeDigest, `{}`)
 
 	addTestEvent(t, d, notify.EventFindingCreated, 3001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
@@ -285,7 +285,7 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 func TestClaimExpiredLeaseRecovers(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 4001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -313,7 +313,7 @@ func TestClaimExpiredLeaseRecovers(t *testing.T) {
 func TestClaimSkipsDisabledChannel(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 5001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -341,7 +341,7 @@ func TestClaimSkipsDisabledChannel(t *testing.T) {
 func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeDigest, `{}`)
 	for i := 0; i < 3; i++ {
 		addTestEvent(t, d, notify.EventFindingCreated, int64(6000+i), notify.Snapshot{Severity: "high"})
 	}
@@ -421,7 +421,7 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 func TestDeliveryStateTransitions(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 7001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -482,7 +482,7 @@ func TestDeliveryStateTransitions(t *testing.T) {
 func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
 	for i := 0; i < 5; i++ {
 		addTestEvent(t, d, notify.EventFindingCreated, int64(8000+i), notify.Snapshot{Severity: "high", Name: "paging test"})
 	}
@@ -610,7 +610,7 @@ func TestSetFindingStatusWithNotifyOnlyEmitsOnRealChange(t *testing.T) {
 func TestNotificationStatsSnapshot(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
 	addTestEvent(t, d, notify.EventFindingCreated, 9001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -708,7 +708,7 @@ func TestNotificationChannelCRUDRoundTrip(t *testing.T) {
 //
 // Historical bug: SaveNotificationChannel had `if RatePerMin <= 0 { use default }`, so
 // while the docs, the UI hint, and takeTokens all interpreted "0=unlimited", the write
-// layer alone silently changed it to 20 (DingTalk/WeCom/Telegram) or 100 (Feishu) —
+// layer alone silently changed it to 20 (Telegram) —
 // operators thought they had lifted the limit while actually being capped, with no hint
 // at all. Only the request body can express the difference between "unspecified" and
 // "explicit 0", so the default is filled in the server layer (see notifyCreateChannel);
@@ -719,8 +719,8 @@ func TestSaveNotificationChannelKeepsExplicitZeroRate(t *testing.T) {
 
 	// Explicit 0 (no rate limit): must be stored as-is.
 	unlimited := &NotificationChannel{
-		Name: "no rate limit", Kind: notify.KindDingTalk, RatePerMin: 0,
-		Config: json.RawMessage(`{"webhook":"https://example.com/h"}`),
+		Name: "no rate limit", Kind: notify.KindWebhook, RatePerMin: 0,
+		Config: json.RawMessage(`{"url":"https://example.com/h"}`),
 	}
 	id, err := d.SaveNotificationChannel(ctx, unlimited)
 	if err != nil {
@@ -740,8 +740,8 @@ func TestSaveNotificationChannelKeepsExplicitZeroRate(t *testing.T) {
 
 	// A negative value is invalid input and must be rejected, not silently rewritten.
 	bad := &NotificationChannel{
-		Name: "negative rate limit", Kind: notify.KindDingTalk, RatePerMin: -1,
-		Config: json.RawMessage(`{"webhook":"https://example.com/h"}`),
+		Name: "negative rate limit", Kind: notify.KindWebhook, RatePerMin: -1,
+		Config: json.RawMessage(`{"url":"https://example.com/h"}`),
 	}
 	if _, err := d.SaveNotificationChannel(ctx, bad); err == nil {
 		t.Fatal("a negative rate limit should be rejected")
@@ -755,7 +755,7 @@ func TestSaveNotificationChannelKeepsExplicitZeroRate(t *testing.T) {
 func TestDeleteChannelCascadesDeliveries(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeRealtime, `{}`)
 	ev := addTestEvent(t, d, notify.EventFindingCreated, 9101, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -792,7 +792,7 @@ func TestDeleteChannelCascadesDeliveries(t *testing.T) {
 func TestClaimDigestBatchHonorsCallerLimit(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
+	ch := newTestChannel(t, d, notify.KindWebhook, NotifyModeDigest, `{}`)
 	for i := 0; i < 10; i++ {
 		addTestEvent(t, d, notify.EventFindingCreated, int64(7000+i), notify.Snapshot{Severity: "high"})
 	}

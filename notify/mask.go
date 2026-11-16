@@ -22,7 +22,7 @@ const MaskedPrefix = "__masked__"
 //	"__masked__:…ab12cd"      carries the last 6 characters of the original as a hint
 //
 // Exposing only the last 6 characters is a deliberate choice: the recognizable
-// part of a webhook address is at its end (e.g. WeCom's key, Feishu's bot id),
+// part of a webhook address is at its end (e.g. a webhook token or a bot id),
 // while the prefix part is the same across bots and has no discriminative value.
 // The last 6 characters are not enough to reconstruct the credential, but enough
 // for the person who configured it to recognize "that's my group".

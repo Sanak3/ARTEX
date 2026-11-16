@@ -15,7 +15,7 @@ import (
 func TestSecretsNeverReturnedInClear(t *testing.T) {
 	s, _, request := trafficEvidenceServer(t)
 	pg := s.m.PG()
-	secrets := []string{"sk-llm-plain-0001", "mcp-env-plain-0002", "cred-plain-0003", "SECding-plain-0004", "tok-plain-0005"}
+	secrets := []string{"sk-llm-plain-0001", "mcp-env-plain-0002", "cred-plain-0003", "SEChdr-plain-0004", "tok-plain-0005"}
 	task, err := s.m.CreateTask("secrets api", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -24,8 +24,8 @@ func TestSecretsNeverReturnedInClear(t *testing.T) {
 	llmID, err := pg.SaveProfile(&db.LLMProfile{Name: "t-secapi", Format: "openai", Model: "m", APIKey: secrets[0]})
 	mcpID, err2 := pg.SaveMCP(&db.MCPServer{Name: "t-secapi", Transport: "http", Env: json.RawMessage(`{"X-API-Key":"` + secrets[1] + `","EMPTY":""}`)})
 	_, err3 := pg.UpsertTaskCredential(taskID, db.TaskCredentialInput{Domain: "x.example", Username: "u", Password: secrets[2]})
-	chID, err4 := pg.SaveNotificationChannel(context.Background(), &db.NotificationChannel{Name: "t-secapi", Kind: "dingtalk",
-		Config: json.RawMessage(`{"webhook":"https://oapi.example/send?access_token=` + secrets[4] + `","secret":"` + secrets[3] + `"}`)})
+	chID, err4 := pg.SaveNotificationChannel(context.Background(), &db.NotificationChannel{Name: "t-secapi", Kind: "webhook",
+		Config: json.RawMessage(`{"url":"https://hooks.example/send?access_token=` + secrets[4] + `","headers":{"Authorization":"Bearer ` + secrets[3] + `"}}`)})
 	t.Cleanup(func() {
 		pg.Exec(`DELETE FROM llm_profiles WHERE id=$1`, llmID)
 		pg.Exec(`DELETE FROM mcp_servers WHERE id=$1`, mcpID)

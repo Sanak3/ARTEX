@@ -38,7 +38,7 @@ const MaxNotifyAttempts = 3
 // in the next period; nothing is lost.
 //
 // Why 500: it is the order of magnitude that, once rendered, still "has readable content"
-// within WeCom's 4096-byte limit; any larger value just moves the truncation point later.
+// within Telegram's 4096-character limit; any larger value just moves the truncation point later.
 const MaxDigestBatchSize = 500
 
 // NotificationDelivery is one delivery job, including the channel config and event

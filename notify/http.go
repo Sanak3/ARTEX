@@ -118,8 +118,8 @@ var notifyTransport = func() *http.Transport {
 //
 // Cross-host redirects are refused: delivery targets in this feature all take
 // the shape of "one fixed endpoint" and would not normally redirect to another
-// host; and the credentials of these platforms (DingTalk's access_token, WeCom's
-// key, Telegram's bot token) **are in the URL** — following a cross-host redirect
+// host; and the credentials of these platforms (e.g. Telegram's bot token) **are in
+// the URL** — following a cross-host redirect
 // means handing the credentials to the redirect target. Same-host redirects
 // (such as adding a trailing slash) are still allowed.
 var httpClient = &http.Client{
@@ -182,8 +182,7 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		// The error text must be redacted before being passed on. Reason:
 		// http.Client.Do returns a *url.Error whose Error() is
 		// `Op "full URL": underlying error`, and the credentials of these
-		// platforms **are in the URL** (DingTalk access_token, WeCom key, Feishu
-		// hook id, Telegram /bot<token>/). Without redaction, the credentials
+		// platforms **are in the URL** (e.g. Telegram /bot<token>/). Without redaction, the credentials
 		// ride this error string to four places: the last_error column of
 		// notification_deliveries (stored in plaintext), the delivery history
 		// API response (**bypassing the channel config masking**), server logs,
@@ -224,9 +223,7 @@ func snippet(raw []byte) string {
 // that there is no "generic and safe" way to tell which part of a URL is the
 // credential:
 //
-//	DingTalk  credential in query            /robot/send?access_token=xxx
-//	WeCom     credential in query            /cgi-bin/webhook/send?key=xxx
-//	Feishu    credential in the **last path segment** /open-apis/bot/v2/hook/<hook_id>
+//	Webhook   credential in query or last path segment (provider-defined)
 //	Telegram  credential in the **middle of the path** /bot<token>/sendMessage
 //
 // "Keeping only the useful parts" means patching per channel, and missing any
@@ -294,4 +291,42 @@ func redactURLsInText(s string) string {
 		i++
 	}
 	return b.String()
+}
+
+// validateHTTPURL checks that the address is usable and the scheme is supported,
+// and applies an internal-network check to literal-IP targets.
+//
+// Two subtleties:
+//
+//  1. **Error messages must be redacted**. url.Parse returns a *url.Error whose
+//     Error() carries the **full original address**, and these platforms'
+//     addresses embed credentials (Telegram
+//     bot token). This once did a plain `return err`, so the
+//     "invalid address format" error carried the credential out — into the test
+//     endpoint's 400 responses, the per-delivery last_error persisted to the DB,
+//     server logs, and the delivery-history API.
+//
+//  2. **Literal IPs are checked against internal ranges directly**, while domains
+//     are left to the dial phase (blockInternalDial is the final enforcement
+//     point and also covers DNS rebinding). Doing it once here gives feedback at
+//     config-save time instead of at the first failed delivery.
+//
+// Restricting schemes is defensive: file:///gopher:// and friends would make
+// http.Client behave unexpectedly (already blocked by the scheme check, but
+// there is no reason to leave that surface open).
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("address cannot be parsed (%s)", redactRequestTarget(raw))
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("only http/https are supported, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return errors.New("missing host name")
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && isBlockedDialIP(ip) && !allowLocalTargets() {
+		return fmt.Errorf("refusing to deliver to loopback/link-local address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
+	}
+	return nil
 }

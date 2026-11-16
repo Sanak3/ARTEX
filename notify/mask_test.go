@@ -7,12 +7,12 @@ import (
 )
 
 func TestMaskedValueHidesBodyButKeepsTailHint(t *testing.T) {
-	const secret = "https://oapi.dingtalk.com/robot/send?access_token=abcdef123456"
+	const secret = "https://hooks.example.com/robot/send?access_token=abcdef123456"
 	got := MaskedValue(secret)
 	if strings.Contains(got, "abcdef123456") {
 		t.Fatalf("masked value leaked the full credential: %q", got)
 	}
-	if strings.Contains(got, "oapi.dingtalk.com") {
+	if strings.Contains(got, "hooks.example.com") {
 		t.Fatalf("masked value should not expose the address body: %q", got)
 	}
 	// The last 6 characters must be kept so the user can recognize which bot it is.
@@ -40,13 +40,13 @@ func TestMaskedValueShortSecretGivesNoHint(t *testing.T) {
 
 func TestMaskConfigMasksOnlySecrets(t *testing.T) {
 	cfg := map[string]any{
-		"webhook": "https://example.com/hook?token=SECRETVALUE",
-		"secret":  "SECtest123456",
-		"port":    float64(587),
-		"host":    "smtp.example.com",
+		"url":    "https://example.com/hook?token=SECRETVALUE",
+		"method": "POST",
+		"port":   float64(587),
+		"host":   "smtp.example.com",
 	}
-	masked := MaskConfig(KindDingTalk, cfg)
-	for _, k := range []string{"webhook", "secret"} {
+	masked := MaskConfig(KindWebhook, cfg)
+	for _, k := range []string{"url"} {
 		s, _ := masked[k].(string)
 		if !IsMasked(s) {
 			t.Errorf("%s should be masked, got %q", k, s)
@@ -71,9 +71,9 @@ func TestMaskConfigUnknownKindReturnsEmpty(t *testing.T) {
 func TestMaskConfigDoesNotMutateInput(t *testing.T) {
 	// Masking is a display-layer behavior; it must not turn around and modify the
 	// real values in the database.
-	cfg := map[string]any{"webhook": "https://example.com/hook", "secret": "SECtest123456"}
-	_ = MaskConfig(KindDingTalk, cfg)
-	if IsMasked(cfg["secret"].(string)) {
+	cfg := map[string]any{"url": "https://example.com/hook?token=SECtest123456"}
+	_ = MaskConfig(KindWebhook, cfg)
+	if IsMasked(cfg["url"].(string)) {
 		t.Fatal("MaskConfig mutated its input, which would cause the real credential to be overwritten by the masked value")
 	}
 }
@@ -175,13 +175,6 @@ func TestPrepareConfigUpdateBlocksDestinationSwap(t *testing.T) {
 			stored:      map[string]any{"bot_token": "123456:REAL", "chat_id": "1", "base_url": "https://api.telegram.org"},
 			incoming:    map[string]any{"base_url": "https://attacker.tld", "bot_token": MaskedValue("123456:REAL")},
 			wantMissing: "bot_token",
-		},
-		{
-			name:        "DingTalk changing the webhook while trying to keep the signing secret",
-			kind:        KindDingTalk,
-			stored:      map[string]any{"webhook": "https://oapi.dingtalk.com/robot/send?access_token=OLD", "secret": "REALSEC"},
-			incoming:    map[string]any{"webhook": "https://attacker.tld/hook"},
-			wantMissing: "secret",
 		},
 	}
 	for _, tc := range cases {
@@ -390,7 +383,6 @@ func TestSecretKeysDeclaredForEveryKind(t *testing.T) {
 	// channel returning an empty slice means its credentials would be echoed to
 	// the browser in plaintext.
 	expect := map[string]bool{
-		KindDingTalk: true, KindFeishu: true, KindWeCom: true,
 		KindWebhook: true, KindTelegram: true, KindEmail: true,
 	}
 	for kind, ch := range registry {

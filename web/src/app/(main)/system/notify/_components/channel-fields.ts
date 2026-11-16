@@ -5,9 +5,6 @@
 // In its own file, adding a channel only touches this file — the page itself needs no changes.
 // Display names and blurbs for channel types. Kept in the frontend because they only affect copy; the backend does not need to know.
 export const KIND_LABEL: Record<string, string> = {
-  dingtalk: "DingTalk",
-  feishu: "Feishu",
-  wecom: "WeCom",
   webhook: "Generic Webhook",
   telegram: "Telegram",
   email: "Email",
@@ -18,8 +15,8 @@ export const KIND_LABEL: Record<string, string> = {
 // A frontend field table is kept here deliberately instead of having the backend send down a schema: the backend only does
 // Validate (required/format), while the UI needs layout and control types — not the same concern.
 // The single coupling point is secret_keys — which fields render as password inputs comes from the backend,
-// because only the channel implementation knows which values are credentials (WeCom's entire Webhook is the credential,
-// whereas DingTalk's is just one secret). A missing entry here for a new channel only blanks the form;
+// because only the channel implementation knows which values are credentials (e.g. the whole target URL of a webhook,
+// or the bot token of Telegram). A missing entry here for a new channel only blanks the form;
 // it does not fail silently (hasFields below surfaces it).
 export type FieldKind = "text" | "password" | "number" | "select" | "textarea" | "switch" | "kv" | "list";
 export interface FieldDef {
@@ -31,37 +28,6 @@ export interface FieldDef {
   options?: { value: string; label: string }[];
 }
 export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
-  dingtalk: [
-    {
-      key: "webhook",
-      label: "Webhook URL",
-      kind: "text",
-      placeholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
-    },
-    {
-      key: "secret",
-      label: "Signing secret",
-      kind: "password",
-      help: "Fill in when the robot's security settings use 'Sign'; leave empty for 'Custom keywords' or when no security setting is enabled",
-    },
-  ],
-  feishu: [
-    {
-      key: "webhook",
-      label: "Webhook URL",
-      kind: "text",
-      placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
-    },
-    { key: "secret", label: "Signature verification secret", kind: "password", help: "Fill in when the robot enables 'Signature verification'; otherwise leave empty" },
-  ],
-  wecom: [
-    {
-      key: "webhook",
-      label: "Webhook URL",
-      kind: "text",
-      placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
-    },
-  ],
   webhook: [
     { key: "url", label: "Target URL", kind: "text", placeholder: "https://your-endpoint.example.com/hook" },
     {
