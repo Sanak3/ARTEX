@@ -1447,6 +1447,20 @@ func (s *AssetStore) DeleteByIDs(ids []int64) (int64, error) {
 }
 
 // CountsByType returns asset counts per type.
+// AssignAssetCompanyIfUnowned binds assetID explicitly to companyID when the
+// asset currently has no company attribution. Existing scope-derived or explicit
+// assignments are preserved.
+func (s *AssetStore) AssignAssetCompanyIfUnowned(assetID, companyID int64) error {
+	if assetID <= 0 || companyID <= 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`
+UPDATE assets
+SET company_id = $2, company_source = 'explicit'
+WHERE id = $1 AND company_id IS NULL`, assetID, companyID)
+	return err
+}
+
 func (s *AssetStore) CountsByType() (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT type, COUNT(*) FROM assets GROUP BY type`)
 	if err != nil {

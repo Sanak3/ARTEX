@@ -255,8 +255,19 @@ func TestUserAgentAndEnv(t *testing.T) {
 	if ua := got.Load().(string); ua != "engagement-ua" {
 		t.Fatalf("set: User-Agent = %q", ua)
 	}
-	if p := ProfileFromEnv(); p.RPS != 0 || p.Name != "off" {
-		t.Fatalf("default profile: %+v, want off", p)
+	// Configured UserAgent must overwrite any caller-supplied User-Agent header.
+	req, _ := http.NewRequestWithContext(context.Background(), "GET", s.URL, nil)
+	req.Header.Set("User-Agent", "Go-http-client/1.1")
+	resp, err := (&http.Client{Transport: New(p).Transport("test", nil)}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if ua := got.Load().(string); ua != "engagement-ua" {
+		t.Fatalf("overwrite: User-Agent = %q, want %q", ua, "engagement-ua")
+	}
+	if p := ProfileFromEnv(); p.RPS != 2 || p.Burst != 4 || p.MaxPerHost != 1 || p.Name != "quiet" || p.UserAgent != DefaultVDPUserAgent {
+		t.Fatalf("default profile: %+v, want quiet with DefaultVDPUserAgent", p)
 	}
 	t.Setenv("ARTEX_NOISE_PROFILE", "Balanced")
 	t.Setenv("ARTEX_TARGET_USER_AGENT", "x/1")
@@ -264,8 +275,12 @@ func TestUserAgentAndEnv(t *testing.T) {
 		t.Fatalf("balanced from env: %+v", p)
 	}
 	t.Setenv("ARTEX_NOISE_PROFILE", "loud")
-	if p := ProfileFromEnv(); p.RPS != 0 {
-		t.Fatalf("unknown profile: %+v, want off", p)
+	if p := ProfileFromEnv(); p.RPS != 2 || p.Name != "quiet" || p.UserAgent != "x/1" {
+		t.Fatalf("unknown profile: %+v, want quiet fallback", p)
+	}
+	t.Setenv("ARTEX_NOISE_PROFILE", "off")
+	if p := ProfileFromEnv(); p.RPS != 0 || p.Name != "off" || p.UserAgent != "" {
+		t.Fatalf("explicit off profile: %+v, want off", p)
 	}
 	for in, want := range map[string]string{"http://Example.COM:80/x": "example.com", "https://a.test:8443/": "a.test:8443"} {
 		if u, _ := url.Parse(in); HostKey(u) != want {

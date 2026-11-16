@@ -93,9 +93,13 @@ func TestOffIsPassthroughAfterSetProfile(t *testing.T) {
 	if len(Current().Snapshot()) != 0 {
 		t.Fatalf("off counted a request: %v", Current().Snapshot())
 	}
-	// Any other profile carries the user agent.
+	// Any other profile carries the configured user agent, or DefaultVDPUserAgent when unset.
 	if p, _ := ProfileByName("balanced"); p.UserAgent != "artex-test/1" {
 		t.Fatalf("balanced UserAgent = %q", p.UserAgent)
+	}
+	t.Setenv("ARTEX_TARGET_USER_AGENT", "")
+	if p, _ := ProfileByName("quiet"); p.UserAgent != DefaultVDPUserAgent {
+		t.Fatalf("quiet default UserAgent = %q, want %q", p.UserAgent, DefaultVDPUserAgent)
 	}
 	if _, ok := ProfileByName(""); ok {
 		t.Fatal(`ProfileByName("") accepted`)

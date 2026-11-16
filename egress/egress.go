@@ -3,8 +3,11 @@
 // profile (the noise_profile setting, else ARTEX_NOISE_PROFILE; SetProfile
 // changes it at runtime) sets every lever: a token bucket, a jitter and a
 // concurrency cap per host, a global concurrency cap, backoff on 429/503, and,
-// for the GET requests of one task, coalescing and a short cache. The default
-// profile, off, is a strict passthrough: requests and timing are unchanged.
+// for the GET requests of one task, coalescing and a short cache. By default
+// (when neither noise_profile nor ARTEX_NOISE_PROFILE is configured), the
+// governor enforces the "quiet" profile for strict CVD rate-limit and
+// researcher-identification compliance; "off" remains available as an explicit
+// passthrough.
 package egress
 
 import (
@@ -43,22 +46,30 @@ type Profile struct {
 	MaxRetries int           // retries after a 429/503 (bodiless GET/HEAD/OPTIONS only)
 	BaseDelay  time.Duration // backoff without Retry-After, doubled per retry
 	MaxDelay   time.Duration // cap of one backoff; a longer Retry-After is not retried
-	UserAgent  string        // ARTEX_TARGET_USER_AGENT, set on requests that have none; "" = unchanged
+	UserAgent  string        // ARTEX_TARGET_USER_AGENT (or DefaultVDPUserAgent), overwrites User-Agent when non-empty
 }
+
+// DefaultVDPUserAgent is the fallback User-Agent applied to all non-off egress
+// profiles when ARTEX_TARGET_USER_AGENT is unset, ensuring outbound requests
+// carry researcher/CVD identification instead of a generic client default.
+const DefaultVDPUserAgent = "ARTEX-CVD-Research/1.0"
 
 // MaxJitter caps the jitter of one send.
 const MaxJitter = 250 * time.Millisecond
 
-// Profiles are the values of ARTEX_NOISE_PROFILE besides off (the default).
+// Profiles are the configured rate-limiting profiles. "quiet" is the default
+// fallback when no profile is explicitly configured.
 var Profiles = map[string]Profile{
 	"quiet":      {Name: "quiet", RPS: 2, Burst: 4, MaxPerHost: 1, MaxGlobal: 8, Jitter: 0.5, CacheTTL: time.Minute, MaxRetries: 3, BaseDelay: 2 * time.Second, MaxDelay: time.Minute},
 	"balanced":   {Name: "balanced", RPS: 5, Burst: 10, MaxPerHost: 2, MaxGlobal: 16, Jitter: 0.2, CacheTTL: 30 * time.Second, MaxRetries: 3, BaseDelay: time.Second, MaxDelay: 30 * time.Second},
 	"aggressive": {Name: "aggressive", RPS: 20, Burst: 40, MaxPerHost: 4, MaxGlobal: 32, Jitter: 0.1, CacheTTL: 10 * time.Second, MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 10 * time.Second},
 }
 
-// ProfileByName returns the profile name names (off, quiet, balanced or
-// aggressive, any case); ok is false for any other name, "" included. A profile
-// other than off carries ARTEX_TARGET_USER_AGENT; off stays a strict passthrough.
+// ProfileByName returns the profile named by name (off, quiet, balanced or
+// aggressive, case-insensitive); ok is false for any other name, "" included.
+// Any profile other than off resolves UserAgent from ARTEX_TARGET_USER_AGENT
+// and falls back to DefaultVDPUserAgent when unset; off stays a strict
+// passthrough.
 func ProfileByName(name string) (p Profile, ok bool) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "off" {
@@ -67,21 +78,30 @@ func ProfileByName(name string) (p Profile, ok bool) {
 	if p, ok = Profiles[name]; !ok {
 		return Profile{Name: "off"}, false
 	}
-	if ua := strings.TrimSpace(os.Getenv("ARTEX_TARGET_USER_AGENT")); strings.ContainsFunc(ua, unicode.IsControl) {
-		log.Printf("[egress] ARTEX_TARGET_USER_AGENT contains a control character; ignored")
-	} else {
-		p.UserAgent = ua
+	ua := strings.TrimSpace(os.Getenv("ARTEX_TARGET_USER_AGENT"))
+	if strings.ContainsFunc(ua, unicode.IsControl) {
+		log.Printf("[egress] ARTEX_TARGET_USER_AGENT contains a control character; using default VDP User-Agent")
+		ua = ""
 	}
+	if ua == "" {
+		ua = DefaultVDPUserAgent
+	}
+	p.UserAgent = ua
 	return p, true
 }
 
-// ProfileFromEnv returns the profile ARTEX_NOISE_PROFILE names; unset, "off" or
-// unknown is off.
+// ProfileFromEnv returns the profile named by ARTEX_NOISE_PROFILE; when unset
+// or unrecognized, it falls back to the "quiet" profile for safe CVD pacing.
 func ProfileFromEnv() Profile {
 	name := strings.TrimSpace(os.Getenv("ARTEX_NOISE_PROFILE"))
+	if name == "" {
+		p, _ := ProfileByName("quiet")
+		return p
+	}
 	p, ok := ProfileByName(name)
-	if !ok && name != "" {
-		log.Printf("[egress] ARTEX_NOISE_PROFILE=%q is not off, quiet, balanced or aggressive; using off", name)
+	if !ok {
+		log.Printf("[egress] ARTEX_NOISE_PROFILE=%q is not off, quiet, balanced or aggressive; using quiet", name)
+		p, _ = ProfileByName("quiet")
 	}
 	return p
 }
@@ -449,7 +469,7 @@ func (d dynamicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 const maxSharedBody = 2 << 20 // a larger response is neither coalesced nor cached
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if ua := t.g.p.UserAgent; ua != "" && req.Header.Get("User-Agent") == "" {
+	if ua := t.g.p.UserAgent; ua != "" {
 		req = req.Clone(req.Context())
 		req.Header.Set("User-Agent", ua)
 	}

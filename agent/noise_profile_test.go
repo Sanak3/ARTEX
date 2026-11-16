@@ -50,8 +50,9 @@ func TestRenderNoiseProfileTable(t *testing.T) {
 	}
 }
 
-// The default must stay identical: with no profile the block is empty and none of
-// the four prompts that can launch Bash gains any text.
+// Verify prompt builders reflect the active egress profile: off suppresses the
+// block, while quiet (including the default ProfileFromEnv fallback) and
+// balanced emit the matching rate-control guidance.
 func TestPromptBuildersNoiseBlock(t *testing.T) {
 	builders := map[string]func() string{
 		"planner":   func() string { return plannerSystem("goal", "/data", "/work") },
@@ -61,6 +62,14 @@ func TestPromptBuildersNoiseBlock(t *testing.T) {
 	}
 	prev := egress.CurrentProfile()
 	t.Cleanup(func() { egress.SetProfile(prev) })
+	// Default ProfileFromEnv() falls back to quiet when ARTEX_NOISE_PROFILE is empty.
+	t.Setenv("ARTEX_NOISE_PROFILE", "")
+	egress.SetProfile(egress.ProfileFromEnv())
+	for name, build := range builders {
+		if got := build(); !strings.Contains(got, noiseProfileHeader+"quiet") {
+			t.Errorf("%s with default profile missing quiet noise block", name)
+		}
+	}
 	// The block follows the current profile, not the environment.
 	t.Setenv("ARTEX_NOISE_PROFILE", "aggressive")
 	egress.SetProfile(egress.Profile{Name: "off"})

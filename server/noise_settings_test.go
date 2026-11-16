@@ -31,7 +31,14 @@ func TestNoiseProfileSettingHTTP(t *testing.T) {
 	clear()
 	defer clear() // before m.Close
 
-	// Precedence: no setting -> env; a valid setting wins; an invalid one falls back to env.
+	// Precedence: no setting & no env -> quiet (with DefaultVDPUserAgent); no setting -> env; a valid setting wins; an invalid one falls back to env.
+	t.Setenv("ARTEX_NOISE_PROFILE", "")
+	t.Setenv("ARTEX_TARGET_USER_AGENT", "")
+	if p := startupNoiseProfile(m.pg); p.Name != "quiet" || p.RPS != 2 || p.Burst != 4 || p.MaxPerHost != 1 || p.UserAgent != egress.DefaultVDPUserAgent {
+		t.Fatalf("no setting and no env: %+v, want quiet with DefaultVDPUserAgent", p)
+	}
+	t.Setenv("ARTEX_NOISE_PROFILE", "quiet")
+	t.Setenv("ARTEX_TARGET_USER_AGENT", "artex-noise-test/1")
 	if p := startupNoiseProfile(m.pg); p.Name != "quiet" {
 		t.Fatalf("no setting: %q, want env quiet", p.Name)
 	}

@@ -17,11 +17,11 @@ import (
 )
 
 // Deterministic ingestion of scanner output files (nmap -oX, nuclei -jsonl,
-// httpx -json, ffuf -of json). The rules are the bbot parser's: only typed
-// fields are read and validated, and every free-text field the target shapes
-// (banner, product, title, template name, extracted value) is kept only inside
-// one Go-quoted fact detail. It never reaches a summary, a notable
-// item or an instruction.
+// httpx -json, dnsx -json, ffuf -of json). The rules are the bbot parser's: only
+// typed fields are read and validated, and every free-text field the target
+// shapes (banner, product, title, template name, extracted value, DNS TXT) is
+// kept only inside one Go-quoted fact detail. It never reaches a summary, a
+// notable item or an instruction.
 
 // scanNotableMax caps the notable items returned per type.
 const scanNotableMax = 20
@@ -378,8 +378,46 @@ type httpxResult struct {
 	Webserver     string          `json:"webserver"`
 	ContentLength int64           `json:"content_length"`
 	Host          string          `json:"host"`
+	HostIP        string          `json:"host_ip"`
 	IP            string          `json:"ip"`
+	A             []string        `json:"a"`
 	TLS           json.RawMessage `json:"tls"`
+}
+
+func firstValidIP(candidates ...string) string {
+	for _, c := range candidates {
+		if ip := net.ParseIP(strings.TrimSpace(c)); ip != nil {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+func validIPList(values []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(values))
+	for _, v := range values {
+		if ip := net.ParseIP(strings.TrimSpace(v)); ip != nil {
+			s := ip.String()
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func validHostList(values []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(values))
+	for _, v := range values {
+		if h := scanHost(v); h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func (s *scanIngest) addHttpx(line []byte) {
@@ -400,11 +438,10 @@ func (s *scanIngest) addHttpx(line []byte) {
 	s.hosts[host] = true
 	s.urls[u] = true
 	item := assetInputItem{Type: "service", URL: u, PageTitle: r.Title, Technologies: r.Tech}
-	for _, c := range []string{r.IP, r.Host} {
-		if ip := net.ParseIP(strings.TrimSpace(c)); ip != nil {
-			item.IP = ip.String()
-			break
-		}
+	if ip := firstValidIP(r.IP, r.Host, r.HostIP); ip != "" {
+		item.IP = ip
+	} else if ip := firstValidIP(r.A...); ip != "" {
+		item.IP = ip
 	}
 	if r.StatusCode > 0 {
 		item.StatusCode = &r.StatusCode
@@ -416,7 +453,168 @@ func (s *scanIngest) addHttpx(line []byte) {
 	s.note("urls", fmt.Sprintf("%s %d", u, r.StatusCode))
 	s.fact(fmt.Sprintf("httpx: %s responded with status %d", u, r.StatusCode),
 		map[string]any{"title": r.Title, "tech": r.Tech, "webserver": r.Webserver, "content_length": r.ContentLength,
-			"host": stripUserinfo(r.Host), "ip": r.IP, "tls": r.TLS})
+			"host": stripUserinfo(r.Host), "ip": item.IP, "tls": r.TLS})
+}
+
+// ---- dnsx -json ----
+
+type dnsxResult struct {
+	Host       string   `json:"host"`
+	A          []string `json:"a"`
+	AAAA       []string `json:"aaaa"`
+	CNAME      []string `json:"cname"`
+	MX         []string `json:"mx"`
+	NS         []string `json:"ns"`
+	TXT        []string `json:"txt"`
+	PTR        []string `json:"ptr"`
+	CAA        []string `json:"caa"`
+	StatusCode string   `json:"status_code"`
+	Resolver   []string `json:"resolver"`
+	TTL        int      `json:"ttl"`
+}
+
+func (s *scanIngest) addDnsx(line []byte) {
+	var r dnsxResult
+	if s.full() {
+		return
+	}
+	if json.Unmarshal(line, &r) != nil {
+		s.Skipped++
+		return
+	}
+	host := scanHostOf(r.Host)
+	if host == "" {
+		s.Skipped++
+		return
+	}
+	aIPs := validIPList(r.A)
+	aaaaIPs := validIPList(r.AAAA)
+	cnames := validHostList(r.CNAME)
+	hasAnswers := len(aIPs) > 0 || len(aaaaIPs) > 0 || len(cnames) > 0 ||
+		len(r.MX) > 0 || len(r.NS) > 0 || len(r.TXT) > 0 || len(r.PTR) > 0 || len(r.CAA) > 0
+	status := strings.ToUpper(bbotToken(strings.TrimSpace(r.StatusCode)))
+	if !hasAnswers && status != "" && status != "NOERROR" {
+		s.Skipped++
+		return
+	}
+	if !hasAnswers && status == "" {
+		s.Skipped++
+		return
+	}
+
+	s.Events++
+	s.hosts[host] = true
+	if net.ParseIP(host) != nil {
+		s.Assets = append(s.Assets, assetInputItem{Type: "ip", IP: host})
+	} else {
+		emitted := false
+		if len(aIPs) > 0 {
+			s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host, RecordType: "A", RecordValue: aIPs})
+			emitted = true
+		}
+		if len(aaaaIPs) > 0 {
+			s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host, RecordType: "AAAA", RecordValue: aaaaIPs})
+			emitted = true
+		}
+		if len(cnames) > 0 {
+			s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host, RecordType: "CNAME", RecordValue: cnames})
+			emitted = true
+		}
+		if !emitted {
+			s.Assets = append(s.Assets, assetInputItem{Type: "subdomain", Domain: host})
+		}
+	}
+
+	if status == "" {
+		status = "NOERROR"
+	}
+	s.note("hosts", host)
+	s.fact(fmt.Sprintf("dnsx: host %s resolved (status %s)", host, status),
+		map[string]any{
+			"a": aIPs, "aaaa": aaaaIPs, "cname": cnames,
+			"mx": r.MX, "ns": r.NS, "txt": r.TXT, "ptr": r.PTR, "caa": r.CAA,
+			"resolver": r.Resolver, "ttl": r.TTL,
+		})
+}
+
+// ScanAssetRecord represents one normalized asset emitted by ParseScanOutput.
+type ScanAssetRecord struct {
+	Type          string
+	Domain        string
+	RecordType    string
+	RecordValue   []string
+	IP            string
+	BoundDomains  []string
+	OpenPorts     []db.PortService
+	URL           string
+	Technologies  []string
+	StatusCode    *int
+	ContentLength *int64
+	PageTitle     string
+	Port          int
+	ServiceName   string
+}
+
+// ScanParseResult contains parsed assets and summary counters from a scanner stream.
+type ScanParseResult struct {
+	Format    string
+	Events    int
+	Ports     int
+	Hosts     int
+	URLs      int
+	Skipped   int
+	Oversized int
+	OverCap   int
+	Truncated bool
+	Assets    []ScanAssetRecord
+}
+
+// ParseScanOutput deterministically parses scanner output in one of the
+// registered formats (nmap-xml, nuclei-jsonl, httpx-jsonl, dnsx-jsonl, ffuf-json).
+func ParseScanOutput(format string, r io.Reader) (*ScanParseResult, error) {
+	read := scanReaders[format]
+	if read == nil {
+		return nil, fmt.Errorf("unsupported scan format %q", format)
+	}
+	s := newScanIngest()
+	if err := read(io.LimitReader(r, scanMaxFileBytes), s); err != nil {
+		return nil, err
+	}
+	out := &ScanParseResult{
+		Format:    format,
+		Events:    s.Events,
+		Ports:     s.Ports,
+		Hosts:     len(s.hosts),
+		URLs:      len(s.urls),
+		Skipped:   s.Skipped,
+		Oversized: s.Oversized,
+		OverCap:   s.OverCap,
+		Truncated: s.Truncated,
+		Assets:    make([]ScanAssetRecord, 0, len(s.Assets)),
+	}
+	for _, a := range s.Assets {
+		svcIP := a.ServiceIP
+		if svcIP == "" {
+			svcIP = a.IP
+		}
+		out.Assets = append(out.Assets, ScanAssetRecord{
+			Type:          a.Type,
+			Domain:        a.Domain,
+			RecordType:    a.RecordType,
+			RecordValue:   a.RecordValue,
+			IP:            svcIP,
+			BoundDomains:  a.BoundDomains,
+			OpenPorts:     a.OpenPorts,
+			URL:           a.URL,
+			Technologies:  a.Technologies,
+			StatusCode:    a.StatusCode,
+			ContentLength: a.ContentLength,
+			PageTitle:     a.PageTitle,
+			Port:          a.Port,
+			ServiceName:   a.ServiceName,
+		})
+	}
+	return out, nil
 }
 
 // ---- ffuf -of json ----

@@ -1,39 +1,37 @@
 {
   "name": "strict-vdp",
-  "version": "v1",
-  "description": "Default rule set mirroring a strict vulnerability-disclosure policy (rewrite it to your program's exact published text; the reviewer only judges against what is written here).",
+  "version": "v2-ncsc-nl-cvd",
+  "description": "Strict Coordinated Vulnerability Disclosure (CVD) policy baseline aligned with NCSC-NL governmental guidelines. The reviewer evaluates submissions strictly against these rules.",
   "accepted_classes": [
-    "SQL injection",
-    "arbitrary file upload / deletion / download with full path and extension control",
-    "remote code execution",
-    "PHP object injection",
-    "significant settings change (impactful application options)",
-    "privilege escalation to contributor level or above",
-    "broken access control on genuinely sensitive objects only (API keys, secrets, password hashes, backup or SQL files)",
-    "IDOR with significant impact (personal-data leakage alone is NOT significant)",
-    "stored XSS that executes on page open with zero interaction, unauthenticated or low-privilege reachable",
-    "CSRF only when it chains into one of the accepted write actions above",
-    "denial of service only when the whole site crashes"
+    "Remote Code Execution (RCE) or command injection demonstrated with a non-destructive command (e.g., id, whoami, hostname)",
+    "SQL injection demonstrated strictly with metadata read (e.g., version(), current_user) or boolean/time-based proof without data exfiltration",
+    "Authentication bypass or Broken Access Control / IDOR granting unauthorized access to administrative panels, internal government systems, or sensitive citizen/employee PII (demonstrated with at most 1 masked record)",
+    "Exposure of sensitive credentials, valid API keys, cryptographic private keys, .env files, database dumps (.sql), or source code repositories (.git) on public government assets",
+    "Server-Side Request Forgery (SSRF) with proven access to internal non-public infrastructure or cloud metadata services",
+    "Arbitrary file read / Local File Inclusion (LFI) / Path Traversal reading non-public system or configuration files",
+    "Subdomain takeover on an active government domain with a benign proof-of-concept file",
+    "Stored or Reflected XSS with high impact affecting authenticated administrative sessions or critical public services (non-self)"
   ],
   "rejected_classes": [
-    "user or account enumeration and other low-impact information disclosure",
-    "personal-data-limited broken access control or IDOR",
-    "CSRF that does not chain into an accepted write action",
-    "role prerequisites at or below contributor level",
-    "blind SSRF",
-    "CSV injection",
-    "open redirects",
-    "self-XSS or XSS requiring unusual interaction"
+    "Missing HTTP security headers (CSP, X-Frame-Options, HSTS, X-Content-Type-Options)",
+    "Email configuration issues (missing or permissive SPF, DKIM, DMARC records)",
+    "SSL/TLS configuration practices, weak ciphers, or expiring certificates",
+    "Software version disclosure / banner grabbing without a demonstrable exploit",
+    "Open redirects without a chained high-impact authentication/token leak",
+    "Self-XSS, clickjacking on non-sensitive pages, or CSRF on unauthenticated/low-impact forms",
+    "Absence of rate limiting, brute-force tests, or any Denial of Service (DoS) testing",
+    "Automated scanner output without manual verification and a concrete, non-destructive Proof of Concept"
   ],
   "format_requirements": {
     "language": "English",
     "version": "the latest released version of the component at the time of writing",
     "poc_perspective": "remote attacker over HTTP; steps a third party can follow end to end; the full PoC lives in the report body, not only in attachments",
     "consolidation": "multiple findings of the same type go into ONE report",
-    "impact": "quantified with its denominator or a concrete demonstrated attacker outcome"
+    "impact": "quantified with its denominator or a concrete demonstrated attacker outcome",
+    "proportionality_compliance": "Proportionality compliance: PoC must stop at the minimum necessary proof (never bulk-download databases or modify production data)"
   },
   "risk_notes": [
-    "an untested or assumption-based report can earn an immediate temporary ban",
-    "a high rejection rate can remove the reporter from the program"
+    "actions exceeding proportionality (bulk data exfiltration, destructive payloads, DoS, or lateral movement) void CVD safe harbor",
+    "unverified scanner dumps or assumption-based reports will be rejected and may result in program exclusion"
   ]
 }
