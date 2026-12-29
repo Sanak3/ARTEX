@@ -332,7 +332,7 @@ func applyInventoryPG(dsn, companyName, reason string, taskID int64, inv parsedD
 	for _, apex := range inv.ApexDomains {
 		inputs = append(inputs, db.ScopeInput{Kind: "domain", Value: apex})
 	}
-	added, skipped, invalid, validationErrs, err := cs.AddScopeInputsChecked(companyID, inputs, reason)
+	added, skipped, invalid, validationErrs, err := cs.AddScopeInputsChecked(companyID, inputs, reason, true)
 	if err != nil {
 		return fmt.Errorf("add company_scope: %w", err)
 	}

@@ -9,6 +9,7 @@ import (
 )
 
 func TestRenderNoiseProfileOff(t *testing.T) {
+	t.Parallel()
 	for _, p := range []egress.Profile{{}, {Name: "off"}, {Name: "off", RPS: 5}} {
 		if got := renderNoiseProfile(p); got != "" {
 			t.Errorf("renderNoiseProfile(%+v) = %q, want empty", p, got)
@@ -17,6 +18,7 @@ func TestRenderNoiseProfileOff(t *testing.T) {
 }
 
 func TestRenderNoiseProfileTable(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name    string
 		rps     int
@@ -67,13 +69,18 @@ func TestRenderNoiseProfileEnforcesExplicitIdentifiableUserAgent(t *testing.T) {
 
 // Verify prompt builders reflect the active egress profile: off suppresses the
 // block, while quiet (including the default ProfileFromEnv fallback) and
-// balanced emit the matching rate-control guidance.
+// balanced emit the matching rate-control guidance. Pure orchestration prompts
+// (mainagent, auto) have no Bash/WebFetch and omit the scanner noise block.
 func TestPromptBuildersNoiseBlock(t *testing.T) {
 	builders := map[string]func() string{
-		"planner":   func() string { return plannerSystem("goal", "/data", "/work") },
-		"worker":    func() string { return workerSystem("", "", "/data", "/run") },
+		"planner": func() string { return plannerSystem("goal", "/data", "/work") },
+		"worker":  func() string { return workerSystem("", "", "/data", "/run") },
+		"pentest": func() string { return chatSystem("pentest", "/data", "/work") },
+		"chat":    func() string { return chatSystem("assistant", "/data", "/work") },
+	}
+	orchestrators := map[string]func() string{
 		"mainagent": func() string { return mainAgentSystem("goal", "/data", "/work") },
-		"chat":      func() string { return chatSystem("auto", "/data", "/work") },
+		"auto":      func() string { return chatSystem("auto", "/data", "/work") },
 	}
 	prev := egress.CurrentProfile()
 	t.Cleanup(func() { egress.SetProfile(prev) })
@@ -99,6 +106,11 @@ func TestPromptBuildersNoiseBlock(t *testing.T) {
 			got := build()
 			if !strings.Contains(got, noiseProfileHeader+profile) || strings.Contains(got, noiseProfileHeader+"aggressive") {
 				t.Errorf("%s after SetProfile(%s) is missing its block or shows the env profile", name, profile)
+			}
+		}
+		for name, build := range orchestrators {
+			if got := build(); strings.Contains(got, noiseProfileHeader) {
+				t.Errorf("orchestrator %s after SetProfile(%s) should not receive scanner noise block", name, profile)
 			}
 		}
 	}

@@ -42,8 +42,8 @@ func TestDialGuardRejectsLoopbackByDefault(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv(AllowLocalTargetsEnv, "") // closing the escape hatch = default behavior
-	_, err := (webhookChannel{}).Send(context.Background(),
-		map[string]any{"url": srv.URL + "/robot/send"}, Message{Items: []Item{{Severity: "high"}}})
+	_, err := (dingTalkChannel{}).Send(context.Background(),
+		map[string]any{"webhook": srv.URL + "/robot/send"}, Message{Items: []Item{{Severity: "high"}}})
 	if err == nil {
 		t.Fatal("delivery to loopback addresses should not be allowed by default")
 	}
@@ -67,8 +67,8 @@ func TestDialGuardAllowsLoopbackWhenOptedIn(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv(AllowLocalTargetsEnv, "1")
-	if _, err := (webhookChannel{}).Send(context.Background(),
-		map[string]any{"url": srv.URL + "/robot/send"}, Message{Items: []Item{{Severity: "high"}}}); err != nil {
+	if _, err := (dingTalkChannel{}).Send(context.Background(),
+		map[string]any{"webhook": srv.URL + "/robot/send"}, Message{Items: []Item{{Severity: "high"}}}); err != nil {
 		t.Fatalf("delivery should work once explicitly allowed: %v", err)
 	}
 }
@@ -117,7 +117,7 @@ func TestValidateHTTPURLRejectsLiteralPrivateTargets(t *testing.T) {
 	}
 	// Public addresses and private-network addresses pass as usual (private
 	// networks are left to the dial phase, which does not block them).
-	for _, raw := range []string{"https://hooks.example.com/robot/send", "http://10.0.0.9/hook"} {
+	for _, raw := range []string{"https://oapi.dingtalk.com/robot/send", "http://10.0.0.9/hook"} {
 		if err := validateHTTPURL(raw); err != nil {
 			t.Errorf("%s should pass validation: %v", raw, err)
 		}
@@ -156,7 +156,7 @@ func TestValidateHTTPURLErrorNeverLeaksCredentials(t *testing.T) {
 	}
 	// Confirm the channel-layer wrapping does not leak the address either.
 	t.Setenv(AllowLocalTargetsEnv, "")
-	err := (webhookChannel{}).Validate(map[string]any{"url": cases[0]})
+	err := (dingTalkChannel{}).Validate(map[string]any{"webhook": cases[0]})
 	if err == nil {
 		t.Fatal("an invalid address should fail validation")
 	}

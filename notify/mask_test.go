@@ -4,15 +4,17 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestMaskedValueHidesBodyButKeepsTailHint(t *testing.T) {
-	const secret = "https://hooks.example.com/robot/send?access_token=abcdef123456"
+	t.Parallel()
+	const secret = "https://oapi.dingtalk.com/robot/send?access_token=abcdef123456"
 	got := MaskedValue(secret)
 	if strings.Contains(got, "abcdef123456") {
 		t.Fatalf("masked value leaked the full credential: %q", got)
 	}
-	if strings.Contains(got, "hooks.example.com") {
+	if strings.Contains(got, "oapi.dingtalk.com") {
 		t.Fatalf("masked value should not expose the address body: %q", got)
 	}
 	// The last 6 characters must be kept so the user can recognize which bot it is.
@@ -25,6 +27,7 @@ func TestMaskedValueHidesBodyButKeepsTailHint(t *testing.T) {
 }
 
 func TestMaskedValueShortSecretGivesNoHint(t *testing.T) {
+	t.Parallel()
 	// If a short credential also exposed its last 6 characters, that would expose
 	// the entire credential.
 	for _, s := range []string{"abc", "abcdef", ""} {
@@ -38,15 +41,39 @@ func TestMaskedValueShortSecretGivesNoHint(t *testing.T) {
 	}
 }
 
-func TestMaskConfigMasksOnlySecrets(t *testing.T) {
-	cfg := map[string]any{
-		"url":    "https://example.com/hook?token=SECRETVALUE",
-		"method": "POST",
-		"port":   float64(587),
-		"host":   "smtp.example.com",
+func TestMaskedValueCountsAndSlicesRunes(t *testing.T) {
+	t.Parallel()
+	// Multi-byte secrets with 6 or fewer characters must not expose a hint even
+	// though their UTF-8 byte length exceeds 6.
+	for _, s := range []string{"密码密钥", "αβγδεζ", "🔑🔑🔑"} {
+		if got := MaskedValue(s); got != MaskedPrefix {
+			t.Fatalf("MaskedValue(%q) = %q, want %q", s, got, MaskedPrefix)
+		}
 	}
-	masked := MaskConfig(KindWebhook, cfg)
-	for _, k := range []string{"url"} {
+	secret := "https://example.test/webhook?k=中文密钥αβγδ"
+	got := MaskedValue(secret)
+	if !utf8.ValidString(got) {
+		t.Fatalf("masked value is not valid UTF-8: %q", got)
+	}
+	want := MaskedPrefix + ":…密钥αβγδ"
+	if got != want {
+		t.Fatalf("MaskedValue(%q) = %q, want %q", secret, got, want)
+	}
+	if !IsMasked(got) {
+		t.Fatalf("masked value not recognized by IsMasked: %q", got)
+	}
+}
+
+func TestMaskConfigMasksOnlySecrets(t *testing.T) {
+	t.Parallel()
+	cfg := map[string]any{
+		"webhook": "https://example.com/hook?token=SECRETVALUE",
+		"secret":  "SECtest123456",
+		"port":    float64(587),
+		"host":    "smtp.example.com",
+	}
+	masked := MaskConfig(KindDingTalk, cfg)
+	for _, k := range []string{"webhook", "secret"} {
 		s, _ := masked[k].(string)
 		if !IsMasked(s) {
 			t.Errorf("%s should be masked, got %q", k, s)
@@ -59,6 +86,7 @@ func TestMaskConfigMasksOnlySecrets(t *testing.T) {
 }
 
 func TestMaskConfigUnknownKindReturnsEmpty(t *testing.T) {
+	t.Parallel()
 	// When the channel kind cannot be recognized, better to let the UI show an
 	// empty configuration than to spit back raw content that may contain
 	// credentials.
@@ -69,16 +97,18 @@ func TestMaskConfigUnknownKindReturnsEmpty(t *testing.T) {
 }
 
 func TestMaskConfigDoesNotMutateInput(t *testing.T) {
+	t.Parallel()
 	// Masking is a display-layer behavior; it must not turn around and modify the
 	// real values in the database.
-	cfg := map[string]any{"url": "https://example.com/hook?token=SECtest123456"}
-	_ = MaskConfig(KindWebhook, cfg)
-	if IsMasked(cfg["url"].(string)) {
+	cfg := map[string]any{"webhook": "https://example.com/hook", "secret": "SECtest123456"}
+	_ = MaskConfig(KindDingTalk, cfg)
+	if IsMasked(cfg["secret"].(string)) {
 		t.Fatal("MaskConfig mutated its input, which would cause the real credential to be overwritten by the masked value")
 	}
 }
 
 func TestMergeConfigKeepsStoredOnMaskedIncoming(t *testing.T) {
+	t.Parallel()
 	stored := map[string]any{"webhook": "https://real/hook", "secret": "REALSECRET", "method": "POST"}
 	// The user only changed method; the browser submits masked values + the new
 	// method.
@@ -97,6 +127,7 @@ func TestMergeConfigKeepsStoredOnMaskedIncoming(t *testing.T) {
 }
 
 func TestMergeConfigEmptyStringClears(t *testing.T) {
+	t.Parallel()
 	stored := map[string]any{"webhook": "https://real/hook", "secret": "REALSECRET"}
 	got := MergeConfig(stored, map[string]any{"secret": ""})
 	if _, ok := got["secret"]; ok {
@@ -109,6 +140,7 @@ func TestMergeConfigEmptyStringClears(t *testing.T) {
 }
 
 func TestMergeConfigKeepsUnmentionedStoredKeys(t *testing.T) {
+	t.Parallel()
 	stored := map[string]any{"host": "smtp.example.com", "port": float64(587), "password": "pw"}
 	got := MergeConfig(stored, map[string]any{"port": float64(465)})
 	if got["host"] != "smtp.example.com" || got["password"] != "pw" {
@@ -128,6 +160,7 @@ func TestMergeConfigKeepsUnmentionedStoredKeys(t *testing.T) {
 // defense logic" — testing only the latter would stay green even if the defense
 // did nothing.
 func TestPrepareConfigUpdateBlocksDestinationSwap(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		kind     string
@@ -176,6 +209,13 @@ func TestPrepareConfigUpdateBlocksDestinationSwap(t *testing.T) {
 			incoming:    map[string]any{"base_url": "https://attacker.tld", "bot_token": MaskedValue("123456:REAL")},
 			wantMissing: "bot_token",
 		},
+		{
+			name:        "DingTalk changing the webhook while trying to keep the signing secret",
+			kind:        KindDingTalk,
+			stored:      map[string]any{"webhook": "https://oapi.dingtalk.com/robot/send?access_token=OLD", "secret": "REALSEC"},
+			incoming:    map[string]any{"webhook": "https://attacker.tld/hook"},
+			wantMissing: "secret",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -208,6 +248,7 @@ func TestPrepareConfigUpdateBlocksDestinationSwap(t *testing.T) {
 // edits must not be blocked by mistake, otherwise this protection would get
 // bypassed or deleted for being "too annoying".
 func TestPrepareConfigUpdateAllowsLegitimateEdits(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		kind     string
@@ -271,6 +312,7 @@ func TestPrepareConfigUpdateAllowsLegitimateEdits(t *testing.T) {
 // "changed", popping "please re-fill the password" at a user who only renamed
 // the channel — false alarms teach people to stop trusting this protection.
 func TestPrepareConfigUpdatePortTypeTolerance(t *testing.T) {
+	t.Parallel()
 	stored := map[string]any{"host": "smtp.corp.com", "port": float64(587), "password": "PW"}
 	// The same port, submitted as an int.
 	if _, err := PrepareConfigUpdate(KindEmail, stored, map[string]any{"port": 587}); err != nil {
@@ -298,6 +340,7 @@ func TestPrepareConfigUpdatePortTypeTolerance(t *testing.T) {
 // The user changed nothing, yet could never save again unless they re-pasted the
 // Bot Token.
 func TestPrepareConfigUpdateSurvivesRepeatedSaveWithBlankDestination(t *testing.T) {
+	t.Parallel()
 	stored := map[string]any{"bot_token": "123:ABC", "chat_id": "-100", "base_url": ""}
 
 	// The frontend buildConfig() submits a value for every field definition of
@@ -344,6 +387,7 @@ func TestPrepareConfigUpdateSurvivesRepeatedSaveWithBlankDestination(t *testing.
 // are real credential exfiltration paths — Telegram's Bot Token travels in the
 // URL path, so changing base_url means handing the Token to the new address.
 func TestPrepareConfigUpdateStillGuardsBlankDestinationChanges(t *testing.T) {
+	t.Parallel()
 	// Direction one: from "empty" (the official address) to a self-hosted one.
 	official := map[string]any{"bot_token": "123:ABC", "chat_id": "-100"}
 	if _, err := PrepareConfigUpdate(KindTelegram, official, map[string]any{
@@ -365,6 +409,7 @@ func TestPrepareConfigUpdateStillGuardsBlankDestinationChanges(t *testing.T) {
 }
 
 func TestDestinationKeysDeclaredForEveryKind(t *testing.T) {
+	t.Parallel()
 	// Same as SecretKeys: if a channel forgets to declare its destination keys,
 	// PrepareConfigUpdate cannot protect it.
 	for kind, ch := range registry {
@@ -378,12 +423,15 @@ func TestDestinationKeysDeclaredForEveryKind(t *testing.T) {
 }
 
 func TestSecretKeysDeclaredForEveryKind(t *testing.T) {
+	t.Parallel()
 	// The compiler already forces every channel to implement SecretKeys; this
 	// double-checks that "no channel turns in a blank sheet on masking" — a
 	// channel returning an empty slice means its credentials would be echoed to
 	// the browser in plaintext.
 	expect := map[string]bool{
-		KindWebhook: true, KindTelegram: true, KindEmail: true,
+		KindDingTalk: true, KindFeishu: true, KindWeCom: true,
+		KindWebhook: true, KindTelegram: true, KindEmail: true, KindSlack: true, KindTeams: true,
+		KindLine: true,
 	}
 	for kind, ch := range registry {
 		if !expect[kind] {
@@ -403,6 +451,7 @@ func TestSecretKeysDeclaredForEveryKind(t *testing.T) {
 // header value — authentication silently fails afterwards, with no error
 // anywhere.
 func TestPrepareConfigUpdateRejectsMaskedInContainer(t *testing.T) {
+	t.Parallel()
 	stored := map[string]any{
 		"url":     "https://legit.example.com/hook",
 		"headers": map[string]any{"Authorization": "Bearer REAL"},

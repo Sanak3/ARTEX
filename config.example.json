@@ -23,5 +23,7 @@
     "daily_token_budget": 2000000
   },
   "_comment_skill_dir": "Skill root directory. Precedence: ARTEX_SKILL_DIR > skill_dir > <binary_dir>/skills.",
-  "skill_dir": "./skills"
+  "skill_dir": "./skills",
+  "_comment_task_user_agents": "Optional per-task scanner User-Agent overrides. Leave empty to use ARTEX_TARGET_USER_AGENT.",
+  "task_user_agents": {}
 }

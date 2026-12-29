@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ func (f schemaExecFunc) ExecContext(ctx context.Context, query string, args ...a
 }
 
 func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
+	t.Parallel()
 	deadlockAttempts := 0
 	delays := []time.Duration{}
 	err := applySchemaWithRetry(t.Context(), schemaExecFunc(func(context.Context, string, ...any) (sql.Result, error) {
@@ -51,13 +54,32 @@ func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
 	}
 }
 
+func TestCreateDatabaseSQLQuotesName(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		want string
+	}{
+		{"artex", `CREATE DATABASE "artex"`},
+		{"artex-db", `CREATE DATABASE "artex-db"`},
+		{"café", `CREATE DATABASE "café"`},
+		{`artex"`, `CREATE DATABASE "artex"""`},
+		{`x"; DROP TABLE y; --`, `CREATE DATABASE "x""; DROP TABLE y; --"`},
+	}
+	for _, tt := range tests {
+		if got := createDatabaseSQL(tt.name); got != tt.want {
+			t.Errorf("createDatabaseSQL(%q)=%q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
 // testDSN returns the configured DSN, skipping the test when neither the env var
 // nor a config file supplies one (DSN no longer has a built-in default).
 func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn, _, err := DSN()
 	if err != nil {
-		t.Skipf("no database config (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	return dsn
 }
@@ -67,7 +89,7 @@ func testDSN(t *testing.T) string {
 func TestOpenSeed(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	defer d.Close()
 
@@ -110,5 +132,127 @@ WHERE a.key = 'planner'`).Scan(&plannerVars); err != nil {
 	}
 	if agents != wantAgents {
 		t.Fatalf("after re-open want %d agents, got %d", wantAgents, agents)
+	}
+}
+
+func TestRmBuiltinRulesLongOperandBeforeFlags(t *testing.T) {
+	t.Parallel()
+	longOp := "./" + strings.Repeat("a", 120)
+	reRF := regexp.MustCompile(recursiveForceDeletePattern)
+	reCrit := regexp.MustCompile(deleteCriticalDirsPattern)
+	reDest := regexp.MustCompile(destructiveSystemCommandsPattern)
+
+	for _, cmd := range []string{
+		"rm " + longOp + " --recursive --force --no-preserve-root /",
+		"rm " + longOp + " -rf /",
+		"rm " + longOp + " -r ./b -f /tmp/x",
+		"rm " + longOp + " -f ./b -r /tmp/x",
+		"rm " + longOp + " --force ./b -r /tmp/x",
+		"rm " + longOp + " --no-preserve-root /",
+		`{"command":"rm ` + longOp + ` --recursive --force --no-preserve-root /"}`,
+		`{"command":"rm ` + longOp + ` -r ./b -f /tmp/x"}`,
+	} {
+		if !reRF.MatchString(cmd) {
+			t.Errorf("recursiveForceDeletePattern missed: %s", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		"rm " + longOp + " --recursive --force --no-preserve-root /",
+		"rm " + longOp + " /etc/passwd",
+		`{"command":"rm ` + longOp + ` /etc/passwd"}`,
+		`{"command":"rm ` + longOp + ` \"/\""}`,
+	} {
+		if !reCrit.MatchString(cmd) {
+			t.Errorf("deleteCriticalDirsPattern missed: %s", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		"rm " + longOp + " --recursive --force --no-preserve-root /",
+		"rm " + longOp + " -r ./b -f /",
+		"rm / --recursive --force",
+		"rm -rf -- /",
+	} {
+		if !reDest.MatchString(cmd) {
+			t.Errorf("destructiveSystemCommandsPattern missed: %s", cmd)
+		}
+	}
+
+	// Benign controls and command-separator boundaries must remain allowed.
+	for _, cmd := range []string{
+		"rm /tmp/a; ls -rf",
+		"rm /tmp/a && ls -rf",
+		"rm /tmp/a | grep -rf x",
+		"rm /tmp/a\nls -rf",
+		`{"command":"rm /tmp/a\nls -rf"}`,
+		`{"command":"rm /tmp/a","description":"-rf"}`,
+		"rm -f /workspace/poc.py",
+		"rm ./file-r",
+		"rm -r -- -f /",
+	} {
+		if reRF.MatchString(cmd) {
+			t.Errorf("recursiveForceDeletePattern false positive: %s", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"rm /tmp/a; ls /etc",
+		"rm /tmp/a && ls /etc",
+		"rm /tmp/a\nls /etc",
+		`{"command":"rm /tmp/a\nls /etc"}`,
+		`{"command":"rm /tmp/a","description":"/etc/passwd"}`,
+		"rm -f /workspace/poc.py",
+		"rm ./file-r",
+	} {
+		if reCrit.MatchString(cmd) {
+			t.Errorf("deleteCriticalDirsPattern false positive: %s", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"rm -rf ./dir; ls /",
+		"rm -r -- -f /",
+		"rm -f /workspace/poc.py",
+		"rm ./file-r",
+	} {
+		if reDest.MatchString(cmd) {
+			t.Errorf("destructiveSystemCommandsPattern false positive: %s", cmd)
+		}
+	}
+}
+
+func TestRecursiveDeleteEquivalentsRule(t *testing.T) {
+	t.Parallel()
+	re := regexp.MustCompile(recursiveDeleteEquivalentsPattern)
+
+	hit := []string{
+		`{"command":"find /workspace/t -delete"}`,
+		`{"command":"find /workspace -name \"*.tmp\" -delete"}`,
+		`{"command":"python3 -c 'import shutil; shutil.rmtree(\"/tmp/x\")'"}`,
+		`{"code":"import shutil\nshutil.rmtree('/workspace/x')"}`,
+		`{"code":"from shutil import rmtree\nrmtree('/workspace/x')"}`,
+		`{"code":"import os\nos.removedirs('/tmp/x')"}`,
+		`{"command":"node -e 'fs.rmSync(\"/tmp/x\", {recursive:true})'"}`,
+		`{"command":"node -e 'fs.promises.rm(\"/tmp/x\", { recursive: true, force: true })'"}`,
+		`{"command":"Remove-Item -Recurse -Force C:\\tmp"}`,
+		`{"command":"Remove-Item C:\\tmp -rec"}`,
+	}
+	for _, s := range hit {
+		if !re.MatchString(s) {
+			t.Errorf("recursiveDeleteEquivalentsPattern missed: %s", s)
+		}
+	}
+
+	miss := []string{
+		`{"command":"find /workspace -name '*.py'"}`,
+		`{"command":"find /workspace -type f"}`,
+		`{"command":"find /workspace -type f; echo -delete"}`,
+		`{"command":"echo delete"}`,
+		`{"command":"node -e 'fs.rmSync(\"/tmp/x\", {recursive:false})'"}`,
+		`{"command":"Remove-Item C:\\tmp\\file.txt"}`,
+	}
+	for _, s := range miss {
+		if re.MatchString(s) {
+			t.Errorf("recursiveDeleteEquivalentsPattern false positive: %s", s)
+		}
 	}
 }

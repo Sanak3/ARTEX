@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
 )
@@ -15,9 +16,9 @@ import (
 func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		pgdb.SkipPGUnavailable(t, err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() })
 	task, err := m.CreateTask("seed ownership", "seed ownership", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +48,7 @@ func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
 }
 
 func TestDeleteTaskFilesRemovesOnlyOwnedWorkspaceAndTranscripts(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 
 	removed := []struct {
@@ -95,6 +97,7 @@ func TestDeleteTaskFilesRemovesOnlyOwnedWorkspaceAndTranscripts(t *testing.T) {
 }
 
 func TestDeleteTaskFilesReportsTranscriptOnlyDeletion(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	path := filepath.Join("transcripts", "exp44-main.jsonl")
 	createDeleteFixture(t, dataDir, path, false)
@@ -110,6 +113,7 @@ func TestDeleteTaskFilesReportsTranscriptOnlyDeletion(t *testing.T) {
 }
 
 func TestDeleteTaskFilesMissingTargetsIsIdempotent(t *testing.T) {
+	t.Parallel()
 	deleted, err := deleteTaskFiles(t.TempDir(), "77", 12)
 	if err != nil {
 		t.Fatalf("delete missing task files: %v", err)
@@ -119,7 +123,61 @@ func TestDeleteTaskFilesMissingTargetsIsIdempotent(t *testing.T) {
 	}
 }
 
+// Deleting a task removes its command-output spill directory, also when the task
+// has no workspace left, and not the spills of another task or of a chat session. A
+// rollback puts the directory back.
+func TestDeleteTaskFilesRemovesSpillDir(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	spill := agent.TaskSpillDir(dataDir, "77")
+	if spill != filepath.Join(dataDir, "spill", "tasks", "77") {
+		t.Fatalf("task spill directory = %s", spill)
+	}
+	file := filepath.Join("spill", "tasks", "77", "output-1-1.txt")
+	kept := []string{
+		filepath.Join("spill", "tasks", "78", "output-1-2.txt"),
+		filepath.Join("spill", "tasks", "7", "output-1-3.txt"),
+		filepath.Join("spill", "sessions", "conv-77", "output-1-4.txt"),
+	}
+	for _, path := range append([]string{file, filepath.Join("tasks", "77", "main", "notes.txt")}, kept...) {
+		createDeleteFixture(t, dataDir, path, false)
+	}
+
+	stage, err := stageTaskFiles(dataDir, "77", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPathMissing(t, spill)
+	if err := stage.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	assertPathExists(t, filepath.Join(dataDir, file))
+
+	if deleted, err := deleteTaskFiles(dataDir, "77", 12); err != nil || !deleted {
+		t.Fatalf("delete task files: deleted=%v err=%v", deleted, err)
+	}
+	assertPathMissing(t, spill)
+	assertPathMissing(t, filepath.Join(dataDir, "tasks", "77"))
+	for _, path := range kept {
+		assertPathExists(t, filepath.Join(dataDir, path))
+	}
+
+	// A task whose workspace is gone still loses its spills.
+	if deleted, err := deleteTaskFiles(dataDir, "78", 13); err != nil || !deleted {
+		t.Fatalf("delete spill-only task files: deleted=%v err=%v", deleted, err)
+	}
+	assertPathMissing(t, agent.TaskSpillDir(dataDir, "78"))
+	assertPathExists(t, filepath.Join(dataDir, kept[1]))
+	assertPathExists(t, filepath.Join(dataDir, kept[2]))
+	for _, parent := range []string{filepath.Join(dataDir, "tasks"), filepath.Dir(spill)} {
+		if dirs, err := filepath.Glob(filepath.Join(parent, ".delete-staging-*")); err != nil || len(dirs) != 0 {
+			t.Fatalf("staging directories in %s = %v (%v), want none", parent, dirs, err)
+		}
+	}
+}
+
 func TestStageTaskFilesRollbackRestoresWorkspaceAndTranscripts(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	paths := []string{
 		filepath.Join("tasks", "77", "notes.txt"),
@@ -137,6 +195,16 @@ func TestStageTaskFilesRollbackRestoresWorkspaceAndTranscripts(t *testing.T) {
 	if !stage.deleted {
 		t.Fatal("expected files to be staged")
 	}
+	// The task and transcript parents can be different mounts. Each move must
+	// stay under the source parent so both staging and rollback can use rename.
+	if len(stage.stageDirs) != 2 {
+		t.Fatalf("staging directories = %v, want one per source parent", stage.stageDirs)
+	}
+	for _, move := range stage.moves {
+		if got, want := filepath.Dir(filepath.Dir(move.staged)), filepath.Dir(move.source); got != want {
+			t.Fatalf("staging parent for %s = %s, want %s", move.source, got, want)
+		}
+	}
 	for _, path := range paths {
 		assertPathMissing(t, filepath.Join(dataDir, path))
 	}
@@ -146,9 +214,13 @@ func TestStageTaskFilesRollbackRestoresWorkspaceAndTranscripts(t *testing.T) {
 	for _, path := range paths {
 		assertPathExists(t, filepath.Join(dataDir, path))
 	}
+	for _, dir := range stage.stageDirs {
+		assertPathMissing(t, dir)
+	}
 }
 
 func TestStageTaskFilesRollbackReportsRestoreFailure(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	workspace := filepath.Join(dataDir, "tasks", "77")
 	createDeleteFixture(t, dataDir, filepath.Join("tasks", "77"), true)
@@ -165,16 +237,14 @@ func TestStageTaskFilesRollbackReportsRestoreFailure(t *testing.T) {
 	if err == nil || !errors.Is(err, cause) || !strings.Contains(err.Error(), "destination already exists") {
 		t.Fatalf("rollback err=%v, want original and restore errors", err)
 	}
-	if _, statErr := os.Stat(stage.stageDir); statErr != nil {
-		t.Fatalf("staging was removed after failed restore: %v", statErr)
-	}
+	assertPathExists(t, stage.moves[0].staged)
 }
 
 func TestManagerDeleteTaskRestoresFilesAndTrafficWhenPostgresDeleteFails(t *testing.T) {
 	dataDir := t.TempDir()
 	m, err := NewManager(dataDir, "")
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		pgdb.SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
 

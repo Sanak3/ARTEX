@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // singleMsg builds a single-send message with quotes and newlines. Deliberately
@@ -33,7 +34,7 @@ func singleMsg() Message {
 // batchMsg builds a batch digest message.
 func batchMsg(n int) Message {
 	m := Message{Batch: true, WindowMinutes: 30, HomeURL: "https://artex.local/function/findings"}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		m.Items = append(m.Items, Item{
 			FindingID: int64(i + 1),
 			Name:      "vuln" + itoa(i+1),
@@ -68,7 +69,153 @@ func capturePost(t *testing.T, respBody string, assert func(t *testing.T, body m
 	return srv
 }
 
+func TestDingTalkSendsActionCardWhenLinkPresent(t *testing.T) {
+	t.Parallel()
+	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		if body["msgtype"] != "actionCard" {
+			t.Fatalf("with a backlink it should send actionCard, got %v", body["msgtype"])
+		}
+		card, _ := body["actionCard"].(map[string]any)
+		if card["singleURL"] != "https://artex.local/function/findings/detail?id=42" {
+			t.Errorf("backlink lost: %v", card["singleURL"])
+		}
+	})
+	if _, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg()); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+}
+
+func TestDingTalkFallsBackToMarkdownForBatch(t *testing.T) {
+	t.Parallel()
+	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		if body["msgtype"] != "markdown" {
+			t.Fatalf("a batch message should send markdown, got %v", body["msgtype"])
+		}
+		md, _ := body["markdown"].(map[string]any)
+		if !strings.Contains(md["text"].(string), "in the last 30 minutes") {
+			t.Errorf("batch body missing the time window: %v", md["text"])
+		}
+	})
+	if _, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, batchMsg(3)); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+}
+
+// TestDingTalkBusinessErrorIsPermanent locks in the "HTTP 200 but errcode != 0"
+// judgment. Not checking errcode would record failed deliveries as successful —
+// a shared pitfall of the domestic IM platforms.
+func TestDingTalkBusinessErrorIsPermanent(t *testing.T) {
+	t.Parallel()
+	srv := capturePost(t, `{"errcode":310000,"errmsg":"keywords not in content"}`, nil)
+	_, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg())
+	if err == nil {
+		t.Fatal("errcode != 0 should error")
+	}
+	if !IsPermanent(err) {
+		t.Fatalf("keyword mismatch is a configuration error and should be marked permanent, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "310000") {
+		t.Errorf("the error should carry the platform error code, got %v", err)
+	}
+}
+
+func TestWeComTruncatesCJKWithinByteLimit(t *testing.T) {
+	t.Parallel()
+	var contentLen int
+	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		md, _ := body["markdown"].(map[string]any)
+		content, _ := md["content"].(string)
+		contentLen = len(content)
+		if !utf8.ValidString(content) {
+			t.Fatal("not valid UTF-8 after truncation — WeCom would reject the whole message")
+		}
+	})
+	// Build a batch long enough to definitely exceed 4096 bytes.
+	m := batchMsg(200)
+	if _, err := (weComChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, m); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	if contentLen > weComMarkdownLimit {
+		t.Fatalf("body %d bytes exceeds the WeCom limit %d", contentLen, weComMarkdownLimit)
+	}
+	if contentLen == 0 {
+		t.Fatal("body is empty")
+	}
+}
+
+func TestWeComRateLimitIsRetryableButKeyErrorIsPermanent(t *testing.T) {
+	t.Parallel()
+	limited := capturePost(t, `{"errcode":45009,"errmsg":"api freq out of limit"}`, nil)
+	_, err := (weComChannel{}).Send(context.Background(), map[string]any{"webhook": limited.URL}, singleMsg())
+	if err == nil || IsPermanent(err) {
+		t.Fatalf("45009 is rolling-window rate limiting, should be retryable, got %v", err)
+	}
+
+	badKey := capturePost(t, `{"errcode":93000,"errmsg":"invalid webhook url"}`, nil)
+	_, err = (weComChannel{}).Send(context.Background(), map[string]any{"webhook": badKey.URL}, singleMsg())
+	if err == nil || !IsPermanent(err) {
+		t.Fatalf("93000 is an invalid key; retries will not fix it, should be permanent, got %v", err)
+	}
+}
+
+func TestFeishuCardStructureAndSign(t *testing.T) {
+	t.Parallel()
+	const secret = "SECtest123"
+	srv := capturePost(t, `{"code":0,"msg":"success"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		if body["msg_type"] != "interactive" {
+			t.Fatalf("should send an interactive card, got %v", body["msg_type"])
+		}
+		card, _ := body["card"].(map[string]any)
+		header, _ := card["header"].(map[string]any)
+		if header["template"] != "orange" {
+			t.Errorf("high severity should use the orange color, got %v", header["template"])
+		}
+		// With a secret configured the signing params must be present, otherwise
+		// Feishu rejects with 19021.
+		if body["sign"] == nil || body["timestamp"] == nil {
+			t.Fatalf("missing signing parameters: %v", body)
+		}
+		// The card elements should include a button whose url points to the
+		// finding details.
+		elements, _ := card["elements"].([]any)
+		foundButton := false
+		for _, e := range elements {
+			em, _ := e.(map[string]any)
+			if em["tag"] != "action" {
+				continue
+			}
+			actions, _ := em["actions"].([]any)
+			for _, a := range actions {
+				am, _ := a.(map[string]any)
+				if am["url"] == "https://artex.local/function/findings/detail?id=42" {
+					foundButton = true
+				}
+			}
+		}
+		if !foundButton {
+			t.Fatal("no button pointing to the detail page in the card")
+		}
+	})
+	cfg := map[string]any{"webhook": srv.URL, "secret": secret}
+	if _, err := (feishuChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+}
+
+func TestFeishuWithoutSecretOmitsSign(t *testing.T) {
+	t.Parallel()
+	srv := capturePost(t, `{"code":0,"msg":"success"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		if body["sign"] != nil || body["timestamp"] != nil {
+			t.Fatalf("signing params must not be present when no secret is configured: %v", body)
+		}
+	})
+	if _, err := (feishuChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg()); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+}
+
 func TestTelegramEscapesHTMLInUntrustedContent(t *testing.T) {
+	t.Parallel()
 	var text string
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, _ *http.Request) {
 		text, _ = body["text"].(string)
@@ -99,6 +246,7 @@ func TestTelegramEscapesHTMLInUntrustedContent(t *testing.T) {
 }
 
 func TestTelegramErrorClassification(t *testing.T) {
+	t.Parallel()
 	rateLimited := capturePost(t, `{"ok":false,"error_code":429,"description":"Too Many Requests"}`, nil)
 	_, err := (telegramChannel{}).Send(context.Background(),
 		map[string]any{"bot_token": "tok", "chat_id": "1", "base_url": rateLimited.URL}, singleMsg())
@@ -115,6 +263,7 @@ func TestTelegramErrorClassification(t *testing.T) {
 }
 
 func TestWebhookDefaultTemplateProducesValidJSON(t *testing.T) {
+	t.Parallel()
 	// This case is the whole point of the default template: when the title
 	// contains quotes and newlines, any naive `"title": "{{.Title}}"` produces
 	// invalid JSON. {{json .}} does not.
@@ -142,6 +291,7 @@ func TestWebhookDefaultTemplateProducesValidJSON(t *testing.T) {
 }
 
 func TestWebhookCustomTemplateAndHeaders(t *testing.T) {
+	t.Parallel()
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, r *http.Request) {
 		if r.Header.Get("X-Token") != "s3cret" {
 			t.Errorf("custom header lost: %v", r.Header)
@@ -164,6 +314,7 @@ func TestWebhookCustomTemplateAndHeaders(t *testing.T) {
 }
 
 func TestWebhookRejectsNonJSONRenderResult(t *testing.T) {
+	t.Parallel()
 	cfg := map[string]any{"url": "https://example.com/hook", "body_template": `not json at all`}
 	_, err := (webhookChannel{}).Send(context.Background(), cfg, singleMsg())
 	if err == nil || !IsPermanent(err) {
@@ -172,6 +323,7 @@ func TestWebhookRejectsNonJSONRenderResult(t *testing.T) {
 }
 
 func TestWebhookValidateCatchesBadConfigEarly(t *testing.T) {
+	t.Parallel()
 	bad := []map[string]any{
 		{},
 		{"url": "file:///etc/passwd"},
@@ -186,6 +338,7 @@ func TestWebhookValidateCatchesBadConfigEarly(t *testing.T) {
 }
 
 func TestEmailMessageIsWellFormed(t *testing.T) {
+	t.Parallel()
 	msg, err := buildEmailMessage("artex@example.com", []string{"a@example.com", "b@example.com"}, singleMsg())
 	if err != nil {
 		t.Fatalf("failed to build the email: %v", err)
@@ -235,6 +388,7 @@ func TestEmailMessageIsWellFormed(t *testing.T) {
 // escape & < > (otherwise tags can be injected), and attribute positions must
 // also escape quotes (otherwise an href can be closed).
 func TestEmailEscapesStructuralInjection(t *testing.T) {
+	t.Parallel()
 	m := Message{
 		Items: []Item{{
 			Severity:  "high",
@@ -266,9 +420,9 @@ func TestEmailEscapesStructuralInjection(t *testing.T) {
 
 func mustExtractHeader(t *testing.T, msg, name string) string {
 	t.Helper()
-	for _, line := range strings.Split(msg, "\r\n") {
-		if strings.HasPrefix(line, name+": ") {
-			return strings.TrimPrefix(line, name+": ")
+	for line := range strings.SplitSeq(msg, "\r\n") {
+		if after, ok := strings.CutPrefix(line, name+": "); ok {
+			return after
 		}
 	}
 	t.Fatalf("header %s not found", name)
@@ -276,6 +430,7 @@ func mustExtractHeader(t *testing.T, msg, name string) string {
 }
 
 func TestChannelValidateReportsMissingFields(t *testing.T) {
+	t.Parallel()
 	// Validation errors are shown directly to the configurator; they must say
 	// what is missing, not a vague "invalid config".
 	cases := []struct {
@@ -283,7 +438,11 @@ func TestChannelValidateReportsMissingFields(t *testing.T) {
 		cfg    map[string]any
 		substr string
 	}{
-		{KindWebhook, map[string]any{}, "URL"},
+		{KindDingTalk, map[string]any{}, "Webhook"},
+		{KindFeishu, map[string]any{}, "Webhook"},
+		{KindWeCom, map[string]any{}, "Webhook"},
+		{KindSlack, map[string]any{}, "Webhook"},
+		{KindTeams, map[string]any{}, "Webhook"},
 		{KindTelegram, map[string]any{}, "Bot Token"},
 		{KindTelegram, map[string]any{"bot_token": "t"}, "Chat ID"},
 		{KindEmail, map[string]any{}, "SMTP"},
@@ -311,6 +470,7 @@ func TestChannelValidateReportsMissingFields(t *testing.T) {
 // would drop every push into failed after the first attempt — and greylisting
 // is exactly where automatic retry should shine.
 func TestEmailSMTPErrorClassification(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		reply     string
 		permanent bool
@@ -340,9 +500,10 @@ func TestEmailSMTPErrorClassification(t *testing.T) {
 }
 
 func TestRegistryCoversAllKinds(t *testing.T) {
-	// All three channels are required — a missing one would silently vanish from
+	t.Parallel()
+	// All nine channels are required — a missing one would silently vanish from
 	// the UI dropdown.
-	want := []string{KindEmail, KindTelegram, KindWebhook}
+	want := []string{KindDingTalk, KindEmail, KindFeishu, KindLine, KindSlack, KindTeams, KindTelegram, KindWebhook, KindWeCom}
 	got := Kinds()
 	if len(got) != len(want) {
 		t.Fatalf("channel count should be %d, got %d: %v", len(want), len(got), got)
@@ -358,15 +519,10 @@ func TestRegistryCoversAllKinds(t *testing.T) {
 	if ValidKind("nope") {
 		t.Error("an unregistered type should not pass validation")
 	}
-	// Decommissioned providers must no longer be accepted.
-	for _, k := range []string{"dingtalk", "feishu", "wecom"} {
-		if ValidKind(k) {
-			t.Errorf("decommissioned channel %q must not be registered", k)
-		}
-	}
 }
 
 func TestPermanentErrorUnwrap(t *testing.T) {
+	t.Parallel()
 	base := &permanentSentinel{}
 	err := Permanent(base)
 	if !IsPermanent(err) {
@@ -386,3 +542,25 @@ func TestPermanentErrorUnwrap(t *testing.T) {
 type permanentSentinel struct{}
 
 func (*permanentSentinel) Error() string { return "sentinel" }
+
+func TestTelegramKeepsUntrustedFieldsOnOneLine(t *testing.T) {
+	t.Parallel()
+	single := Message{Items: []Item{{
+		Severity:  "high",
+		Name:      "title",
+		VulnClass: "c\nFake: x",
+		Assets:    []string{"h\nq"},
+	}}}
+	text, _ := telegramHTML(single)
+	for _, forged := range []string{"\nFake", "\nq"} {
+		if strings.Contains(text, forged) {
+			t.Errorf("untrusted newline forged a line %q in %q", forged, text)
+		}
+	}
+	digest := batchMsg(1)
+	digest.Items[0].Name = "a\n2. Critical · fake entry"
+	text, _ = telegramHTML(digest)
+	if strings.Contains(text, "\n2. Critical") {
+		t.Errorf("untrusted newline forged a digest entry in %q", text)
+	}
+}

@@ -7,6 +7,7 @@ import (
 )
 
 func TestFindingEvidenceLockNamespace(t *testing.T) {
+	t.Parallel()
 	for _, reserved := range []int64{7337741001, 7337741002, 7337741003} {
 		if findingEvidenceLockKey == reserved {
 			t.Fatal("evidence lock collides with migration/test/company lock")
@@ -32,7 +33,11 @@ func TestFindingTrafficLegacyArchiveDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID); d.DeleteTask(task.ID) }()
+			defer func() {
+				_, _ = d.DeleteFindingsByTask(task.ID)
+				_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+				_ = d.DeleteTask(task.ID)
+			}()
 			f, err := d.Exploration(task.ExplorationID).RecordFinding(t.Context(), RecordFindingInput{TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "legacy", Severity: "low"})
 			if err != nil {
 				t.Fatal(err)
