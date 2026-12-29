@@ -88,6 +88,46 @@ Every finding recorded in strict CVD mode is evaluated by `report.IsNCSCEligible
 - **Non-destructive audit retention:** `not_eligible` findings are **never deleted**. They stay stored in `findings` (`eligibility_status = 'not_eligible'`, `eligibility_reason = ...`) and linked in the exploration graph via a `yields` edge (eligible findings link via `proves`) with structured `slog` audit logs so an operator can review or override manually.
 - `GET /api/exploration/findings/{id}/ncsc-report` refuses `not_eligible` findings with HTTP `422` unless `?include_ineligible=1` is explicitly passed for manual inspection.
 
+### Override manual de elegibilidade (`PATCH /api/exploration/findings/{id}/eligibility`)
+
+Use o override manual **apenas** quando um operador humano revisar um finding marcado como `not_eligible` e constatar que existe um cenário real de exploração/cadeia de impacto elegível ao CVD do NCSC-NL — ou, inversamente, quando quiser rebaixar manualmente um finding `eligible` para `not_eligible`.
+
+- **Autenticação & RBAC:** requer `perm.Authenticated` (`Authorization: Bearer <TOKEN>`).
+- **Validação estrita:**
+  - `eligibility_status`: somente `"eligible"` ou `"not_eligible"` (outros valores → HTTP `400`).
+  - `eligibility_reason`: obrigatório e **deve iniciar com `operator_override:`** seguido de justificativa textual (caso contrário → HTTP `400`). **O operador humano é integralmente responsável pela veracidade e proporcionalidade dessa justificativa.**
+  - `operator_note`: opcional, máximo de 500 caracteres (`> 500` → HTTP `400`).
+  - Campos desconhecidos no JSON são rejeitados com HTTP `400` (proteção contra *mass-assignment*).
+- **Travas de segurança inegociáveis:**
+  - **Não substitui nem pula o portão de qualidade:** promover um finding para `eligible` apenas libera o finding para ser avaliado pelo `cvd_scheduler` (`EvaluateFindingQualityGate` / `ValidateNCSCReport` contra `strict-vdp.json`) na rodada seguinte. Ele **nunca** salta diretamente para `ready_for_human_review`.
+  - **Escopo estrito (`ARTEX_STRICT_SCOPE_COMPANY=NCSC-NL`):** tentativas de override em findings fora do escopo `NCSC-NL` retornam HTTP `403`.
+  - **No-op auditado:** se o finding já estiver `eligible` e `ready_for_human_review`, um `PATCH` para `eligible` retorna HTTP `200` sem alterar o banco nem duplicar arestas no grafo, registrando apenas o evento de auditoria.
+  - **Auditoria completa:** persiste `updated_by` e `updated_at` no finding, grava nó de decisão com `operator_override: true` no grafo de exploração (`proves` para `eligible`, `yields` para `not_eligible`) e emite log estruturado `slog` (`cvd_finding_eligibility_override`).
+  - **Sem auto-submissão:** o override nunca gera submissão nem chamada de rede ao NCSC-NL.
+
+#### Exemplos de `curl`
+
+```bash
+# 1. Promover manualmente um finding not_eligible para eligible (seguirá para o Quality Gate):
+curl -s -X PATCH http://127.0.0.1:8787/api/exploration/findings/42/eligibility \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "eligibility_status": "eligible",
+    "eligibility_reason": "operator_override: versão exposta encadeada com RCE confirmado em /api/render",
+    "operator_note": "Validado manualmente pelo operador antes do reteste de evidência."
+  }'
+
+# 2. Rebaixar manualmente um finding eligible para not_eligible:
+curl -s -X PATCH http://127.0.0.1:8787/api/exploration/findings/42/eligibility \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "eligibility_status": "not_eligible",
+    "eligibility_reason": "operator_override: comportamento intencional sem impacto em C/I/D"
+  }'
+```
+
 ---
 
 ## 5. Quality Gate in `cvd_scheduler` & Metrics
@@ -244,4 +284,70 @@ systemctl list-timers artex-scope-refresh.timer
 
 # Access Web UI safely from your workstation via SSH port-forward (UI stays bound to 127.0.0.1:8787)
 ssh -N -L 8787:127.0.0.1:8787 user@your-artex-vps
+```
+
+---
+
+## 8. Smoke test de ativação (`scripts/smoke_test_cvd_vps.sh`)
+
+Antes de ligar `ARTEX_CONTINUOUS_CVD=1` na VPS de produção, execute o smoke test de ativação para validar toda a esteira CVD em ambiente real (Linux + PostgreSQL remoto via túnel SSH + Gemini) **sem tocar em nenhum domínio externo do NCSC-NL**.
+
+### Preparação segura de credenciais
+
+```bash
+sudo cp scripts/smoke_test_cvd_vps.secrets.example /etc/artex/smoke.env
+sudo chmod 600 /etc/artex/smoke.env
+# Preencha ARTEX_API_TOKEN (JWT de operador) e ARTEX_PG_DSN (127.0.0.1:5432) fora do repositório.
+```
+
+### Ordem de execução recomendada
+
+```bash
+# 1. Dry-run somente leitura (Etapas 1-3 e 8-10, sem inserir registros sintéticos):
+./scripts/smoke_test_cvd_vps.sh --secrets-file /etc/artex/smoke.env --dry-run-only
+
+# 2. Validação completa (Etapas 1-10 com dados sintéticos limpos automaticamente ao final):
+./scripts/smoke_test_cvd_vps.sh --secrets-file /etc/artex/smoke.env
+```
+
+### Flags disponíveis
+
+| Flag | Descrição |
+| --- | --- |
+| `--base-url URL` | Endpoint local do ARTEX (padrão `http://127.0.0.1:8787`; aceita apenas loopback). |
+| `--token TOKEN` | Bearer JWT de operador (prefira `ARTEX_API_TOKEN` ou `--secrets-file`). |
+| `--pg-dsn DSN` | DSN PostgreSQL local via túnel SSH (nunca exibido nos logs). |
+| `--secrets-file PATH` | Arquivo `chmod 600` fora do repositório com `ARTEX_API_TOKEN` e `ARTEX_PG_DSN`. |
+| `--log PATH` | Caminho do log com segredos redatados (padrão `scripts/smoke_test_cvd_vps.log`). |
+| `--dry-run-only` | Executa somente etapas 1–3 e 8–10, pulando etapas 4–7 (`SKIP`) sem gravar dados sintéticos. |
+| `--keep-test-data` | Preserva os registros sintéticos criados nas etapas 4–7 e imprime os `DELETE` exatos por ID para limpeza manual. |
+| `--confirm-real-traffic` | Confirmação explícita para auditoria de tráfego real do dia (o script continua sem enviar sondagens externas). |
+
+### O que cada etapa valida
+
+1. **Dependências:** `artex-pg-tunnel.service` ativo, `psql` conectado em `127.0.0.1:5432`, `/api/health` HTTP `200`.
+2. **Escopo NCSC-NL:** `company_scope` para `NCSC-NL` ≥ 1 e verificação de escopos ativos fora de `NCSC-NL`.
+3. **RBAC e rotas CVD:** `/api/cvd/quality-gate/stats` (200 + chaves `passed`, `failed_by_reason`, `not_eligible`), `/api/cvd/submissions` (200) e bloqueio `422` / auditoria `200` (`?include_ineligible=1`) para findings `not_eligible`.
+4. **Filtro de elegibilidade:** finding sintético `not_eligible` (`exposed_metadata_without_exploit`) gravado sem aparecer em `ready_for_human_review` e bloqueado com `422` no relatório.
+5. **Portão de qualidade:** finding incompleto sem citação literal falha com `missing_literal_traffic_citation` (`needs_retest_or_docs`); finding completo passa (`ready_for_human_review`); `/api/cvd/quality-gate/stats` reflete ambos.
+6. **Dossiê:** `POST /api/cvd/submissions` (`201`), `PATCH` para `resolved` + `SMOKE-TEST-0001` (`200`), tentativa de mutação de `report_markdown` bloqueada (`400`), e `GET /api/cvd/submissions/export?format=md` contendo `SMOKE-TEST-0001`.
+7. **Override de elegibilidade:** `PATCH /api/exploration/findings/{id}/eligibility` promove `not_eligible` → `eligible` (`200`, sem pular o portão de qualidade) e restaura para `not_eligible` (`200`).
+8. **Gemini e budget:** perfis `gemini-planner` e `gemini-worker` presentes, `ARTEX_GEMINI_DAILY_TOKEN_BUDGET` definido e consumo diário abaixo do teto (alerta acima de 80%).
+9. **Noise Governor e UA:** ausência de perfil `aggressive` e 100% do tráfego do dia com `User-Agent: ARTEX-CVD-Research/1.0` (`SKIP` justificado se não houver tráfego no dia).
+10. **Landlock / sandbox:** variáveis `ARTEX_SANDBOX` e `ARTEX_LANDLOCK` presentes em `artex.service` e `sandbox_mode` ativo em `/api/settings`.
+
+### Limpeza de dados sintéticos
+
+Por padrão, o script executa limpeza automática (`trap EXIT`) usando **`DELETE` apenas pelos IDs exatos** criados durante a execução (nunca `DROP`/`TRUNCATE`). Se rodar com `--keep-test-data`, o script imprime ao final os comandos `DELETE FROM cvd_submissions / finding_traffic_bindings / findings / traffic_evidence_snapshots WHERE id = ...` exatos para remoção manual.
+
+### Critério de pronto para `ARTEX_CONTINUOUS_CVD=1`
+
+O ambiente só está pronto para habilitar `ARTEX_CONTINUOUS_CVD=1` em `/etc/artex/artex.env` quando:
+- `./scripts/smoke_test_cvd_vps.sh --secrets-file /etc/artex/smoke.env` encerrar com **`exit 0`**;
+- Todas as 10 etapas estiverem **`PASS`** (ou **`SKIP` justificado** na Etapa 9 caso ainda não haja tráfego de alvo no dia);
+- Nenhuma etapa estiver **`FAIL`**.
+
+Para validar o próprio script localmente com mock HTTP + SQLite antes do deploy:
+```bash
+./scripts/smoke_test_cvd_vps_test.sh
 ```
