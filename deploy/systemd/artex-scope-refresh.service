@@ -1,0 +1,19 @@
+[Unit]
+Description=Refresh NCSC-NL CVD Domain Scope Allowlist in PostgreSQL
+After=network-online.target artex-pg-tunnel.service
+Wants=artex-pg-tunnel.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/artex/artex.env
+# If /etc/artex/dutch-domains.txt exists, import it with import-dutch-domains;
+# otherwise re-apply the bundled scripts/seed_ncsc_nl_scope.sql idempotently.
+ExecStart=/usr/bin/env bash -c 'if [[ -f /etc/artex/dutch-domains.txt ]]; then /usr/local/bin/import-dutch-domains --input /etc/artex/dutch-domains.txt --company "${ARTEX_STRICT_SCOPE_COMPANY:-NCSC-NL}" --apply; else psql "${ARTEX_PG_DSN}" -v ON_ERROR_STOP=1 -f /opt/artex/scripts/seed_ncsc_nl_scope.sql; fi'
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=artex-scope-refresh
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectKernelModules=true
+RestrictRealtime=true

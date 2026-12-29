@@ -269,6 +269,10 @@ worker remains confined to the intent it claimed.
   prompt/playbook material.
 - **Single binary**: the Next.js UI is embedded with `go:embed`; PostgreSQL is the only external
   dependency.
+- **24/7 NCSC-NL CVD Mode (Gemini)**: dual-tier Gemini routing (`gemini-planner` / `gemini-worker`),
+  daily UTC token budget, strict `company_scope` Target Gate (DNS/dial/redirect), quiet-only Noise
+  Governor, NCSC Markdown/JSON report export, and hardened systemd units — see
+  [docs/ncsc-nl-cvd-24x7.md](docs/ncsc-nl-cvd-24x7.md).
 
 ---
 

@@ -1,0 +1,47 @@
+[Unit]
+Description=ARTEX Autonomous Security Assessment Platform (NCSC-NL CVD 24/7)
+Documentation=https://github.com/BaaRai/ARTEX
+After=network-online.target artex-pg-tunnel.service
+Wants=network-online.target artex-pg-tunnel.service
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/artex/artex.env
+Environment=ARTEX_CONFIG=/etc/artex/config.json
+Environment=ARTEX_JWT_KEY_DIR=/var/lib/artex/keys
+Environment=ARTEX_SKILL_DIR=/opt/artex/skills
+Environment=ARTEX_STRICT_SCOPE_COMPANY=NCSC-NL
+Environment=ARTEX_NOISE_PROFILE=quiet
+Environment=ARTEX_TARGET_USER_AGENT=ARTEX-CVD-Research/1.0
+
+# Wait up to 30s for the PostgreSQL SSH tunnel (127.0.0.1:5432) before booting ARTEX.
+ExecStartPre=/usr/bin/env bash -c 'for i in $(seq 1 30); do (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null && exit 0; sleep 1; done; echo "PostgreSQL endpoint 127.0.0.1:5432 is unreachable (is artex-pg-tunnel.service active?)" >&2; exit 1'
+
+ExecStart=/usr/local/bin/artex -addr 127.0.0.1:8787 -proxy 127.0.0.1:8788 -data /var/lib/artex/data
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Persistent logs via systemd journal (`journalctl -u artex -f`)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=artex
+
+# Systemd sandboxing & hardening
+DynamicUser=true
+StateDirectory=artex
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/artex
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictRealtime=true
+LockPersonality=true
+ReadWritePaths=/var/lib/artex
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,34 @@
+[Unit]
+Description=SSH Tunnel to Remote PostgreSQL for ARTEX (127.0.0.1:5432)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Create /etc/artex/pg-tunnel.env with:
+#   ARTEX_PG_SSH_TARGET=user@your-pg-vps
+#   ARTEX_PG_SSH_KEY=/etc/artex/pg_tunnel_ed25519
+EnvironmentFile=/etc/artex/pg-tunnel.env
+ExecStart=/usr/bin/ssh -NT \
+  -o BatchMode=yes \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -o StrictHostKeyChecking=accept-new \
+  -i ${ARTEX_PG_SSH_KEY} \
+  -L 127.0.0.1:5432:127.0.0.1:5432 \
+  ${ARTEX_PG_SSH_TARGET}
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=artex-pg-tunnel
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelModules=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target
