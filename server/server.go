@@ -146,6 +146,9 @@ type Server struct {
 
 	llmReloadMu sync.Mutex // serializes configuration reads through global publication
 
+	cvdQualityGateMu sync.Mutex
+	cvdQualityGate   *cvdQualityGateTracker
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -1391,6 +1394,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.registerFindingTraffic(mux)
 	s.handle(mux, "GET /api/exploration/findings/{id}", perm.Authenticated, s.getFinding)
 	s.handle(mux, "GET /api/exploration/findings/{id}/ncsc-report", perm.Authenticated, s.handleFindingNCSCReport)
+	s.handle(mux, "GET /api/cvd/quality-gate/stats", perm.Authenticated, s.handleCVDQualityGateStats)
 	s.handle(mux, "GET /api/exploration/findings/{id}/lineage", perm.Authenticated, s.findingLineage)
 	s.handle(mux, "POST /api/exploration/findings/{id}/deepen", perm.Authenticated, s.deepenFinding)
 	s.handle(mux, "GET /api/exploration/findings/{id}/retests", perm.Authenticated, s.listFindingRetests)

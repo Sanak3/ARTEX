@@ -4,14 +4,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/report"
 )
 
 const (
@@ -66,20 +70,275 @@ type CVDWorkKind string
 
 const (
 	CVDWorkRetest        CVDWorkKind = "retest"
+	CVDWorkDocumentation CVDWorkKind = "documentation_retest"
 	CVDWorkAttackSurface CVDWorkKind = "attack_surface"
 	CVDWorkRecon         CVDWorkKind = "recon"
 )
 
+// Quality gate statuses persisted on findings.quality_gate_status.
+const (
+	QualityGateReadyForHumanReview = "ready_for_human_review"
+	QualityGateNeedsRetestOrDocs   = "needs_retest_or_docs"
+	QualityGateNotEligible         = "not_eligible"
+)
+
 // CVDWorkItem is one prioritized, scope-verified unit of continuous CVD work.
 type CVDWorkItem struct {
-	Kind        CVDWorkKind
-	Priority    int // lower is higher priority (1=retest, 2=attack_surface, 3=recon)
-	TargetKey   string
-	TargetHost  string
-	FindingID   int64
-	AssetID     int64
-	Description string
-	Goal        string
+	Kind               CVDWorkKind
+	Priority           int // lower is higher priority (1=retest/docs, 2=attack_surface, 3=recon)
+	TargetKey          string
+	TargetHost         string
+	FindingID          int64
+	AssetID            int64
+	QualityGateFailure []string
+	Description        string
+	Goal               string
+}
+
+// QualityGateDecision captures the result of evaluating a finding against the
+// NCSC-NL eligibility filter and strict-vdp.json report quality gate.
+type QualityGateDecision struct {
+	FindingID           int64                       `json:"finding_id"`
+	Status              string                      `json:"status"`
+	Eligible            bool                        `json:"eligible"`
+	EligibilityReason   string                      `json:"eligibility_reason,omitempty"`
+	ReadyForHumanReview bool                        `json:"ready_for_human_review"`
+	FailureCodes        []string                    `json:"quality_gate_failure,omitempty"`
+	Gaps                []string                    `json:"gaps,omitempty"`
+	Report              *report.NCSCReport          `json:"report,omitempty"`
+	Validation          report.NCSCValidationResult `json:"validation"`
+	ComplementationWork *CVDWorkItem                `json:"-"`
+}
+
+// CVDQualityGateStats is returned by GET /api/cvd/quality-gate/stats.
+type CVDQualityGateStats struct {
+	Passed         int            `json:"passed"`
+	FailedByReason map[string]int `json:"failed_by_reason"`
+	NotEligible    int            `json:"not_eligible"`
+}
+
+type cvdQualityGateTracker struct {
+	mu        sync.RWMutex
+	decisions map[int64]QualityGateDecision
+}
+
+func newCVDQualityGateTracker() *cvdQualityGateTracker {
+	return &cvdQualityGateTracker{
+		decisions: make(map[int64]QualityGateDecision),
+	}
+}
+
+func (tr *cvdQualityGateTracker) Record(d QualityGateDecision) {
+	if tr == nil || d.FindingID <= 0 {
+		return
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.decisions[d.FindingID] = d
+}
+
+func (tr *cvdQualityGateTracker) HydrateFromFindings(findings []*db.DBFinding) {
+	if tr == nil {
+		return
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	for _, f := range findings {
+		if f == nil || f.ID <= 0 {
+			continue
+		}
+		if _, exists := tr.decisions[f.ID]; exists {
+			continue
+		}
+		switch {
+		case strings.EqualFold(f.EligibilityStatus, report.EligibilityNotEligible) ||
+			strings.EqualFold(f.QualityGateStatus, QualityGateNotEligible):
+			tr.decisions[f.ID] = QualityGateDecision{
+				FindingID:         f.ID,
+				Status:            QualityGateNotEligible,
+				Eligible:          false,
+				EligibilityReason: f.EligibilityReason,
+			}
+		case strings.EqualFold(f.QualityGateStatus, QualityGateReadyForHumanReview):
+			tr.decisions[f.ID] = QualityGateDecision{
+				FindingID:           f.ID,
+				Status:              QualityGateReadyForHumanReview,
+				Eligible:            true,
+				ReadyForHumanReview: true,
+			}
+		case strings.EqualFold(f.QualityGateStatus, QualityGateNeedsRetestOrDocs):
+			tr.decisions[f.ID] = QualityGateDecision{
+				FindingID:    f.ID,
+				Status:       QualityGateNeedsRetestOrDocs,
+				Eligible:     true,
+				FailureCodes: splitFailureCodes(f.QualityGateFailure),
+			}
+		}
+	}
+}
+
+func (tr *cvdQualityGateTracker) Snapshot() CVDQualityGateStats {
+	out := CVDQualityGateStats{
+		FailedByReason: map[string]int{},
+	}
+	if tr == nil {
+		return out
+	}
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	for _, d := range tr.decisions {
+		switch d.Status {
+		case QualityGateReadyForHumanReview:
+			out.Passed++
+		case QualityGateNotEligible:
+			out.NotEligible++
+		case QualityGateNeedsRetestOrDocs:
+			if len(d.FailureCodes) == 0 {
+				out.FailedByReason["unspecified"]++
+				continue
+			}
+			for _, code := range d.FailureCodes {
+				if c := strings.TrimSpace(code); c != "" {
+					out.FailedByReason[c]++
+				}
+			}
+		}
+	}
+	return out
+}
+
+func splitFailureCodes(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// EvaluateFindingQualityGate gates promotion to the human review queue:
+//  1. Rejects findings failing report.IsNCSCEligible (or already marked not_eligible).
+//  2. Renders the NCSC-NL submission draft via report.BuildNCSCReport.
+//  3. Validates the draft via report.ValidateNCSCReport against strict-vdp.json.
+//  4. Promotes passing findings to ready_for_human_review; routes failing findings
+//     back to retest/documentation with explicit failure codes so a worker can
+//     collect the missing evidence.
+func EvaluateFindingQualityGate(
+	companyName string,
+	allowedDomains []string,
+	f *db.DBFinding,
+	opt report.NCSCReportOptions,
+	rules report.StrictVDPRules,
+	retestVerdict string,
+) QualityGateDecision {
+	if f == nil {
+		return QualityGateDecision{Status: QualityGateNotEligible, Eligible: false, EligibilityReason: "nil finding"}
+	}
+	if strings.EqualFold(strings.TrimSpace(f.EligibilityStatus), report.EligibilityNotEligible) {
+		return QualityGateDecision{
+			FindingID:         f.ID,
+			Status:            QualityGateNotEligible,
+			Eligible:          false,
+			EligibilityReason: f.EligibilityReason,
+		}
+	}
+
+	nf := report.FindingFromDB(f, companyName, allowedDomains, retestVerdict)
+	if opt.AffectedHost != "" && nf.AffectedHost == "" {
+		nf.AffectedHost = strings.TrimSpace(opt.AffectedHost)
+	}
+	if opt.ProofOfConcept != "" && nf.ProofOfConcept == "" {
+		nf.ProofOfConcept = strings.TrimSpace(opt.ProofOfConcept)
+	}
+	if opt.Impact != "" && nf.Impact == "" {
+		nf.Impact = strings.TrimSpace(opt.Impact)
+	}
+	if ok, reason := report.IsNCSCEligible(nf); !ok {
+		return QualityGateDecision{
+			FindingID:         f.ID,
+			Status:            QualityGateNotEligible,
+			Eligible:          false,
+			EligibilityReason: reason,
+		}
+	}
+
+	doc := report.BuildNCSCReport(f, opt)
+	val := report.ValidateNCSCReport(doc, rules)
+	if val.Ready {
+		return QualityGateDecision{
+			FindingID:           f.ID,
+			Status:              QualityGateReadyForHumanReview,
+			Eligible:            true,
+			ReadyForHumanReview: true,
+			Report:              &doc,
+			Validation:          val,
+		}
+	}
+
+	host := doc.AffectedHost
+	if host == "" {
+		host = nf.AffectedHost
+	}
+	failureCSV := strings.Join(val.FailureCodes, ", ")
+	work := &CVDWorkItem{
+		Kind:               CVDWorkDocumentation,
+		Priority:           1,
+		TargetKey:          fmt.Sprintf("finding:%d", f.ID),
+		TargetHost:         host,
+		FindingID:          f.ID,
+		QualityGateFailure: append([]string(nil), val.FailureCodes...),
+		Description: fmt.Sprintf("[CVD Quality-Gate Retest · %s] Complete missing evidence for finding #%d (%s)",
+			companyName, f.ID, strings.TrimSpace(f.Name)),
+		Goal: fmt.Sprintf("Finding #%d failed the NCSC-NL quality gate (quality_gate_failure: %s). Re-verify and complement the finding on authorized %s host %s under strict quiet CVD policy (<=2 req/s, identifiable User-Agent, non-destructive PoC only) so every strict-vdp.json requirement is satisfied. Do not auto-submit.",
+			f.ID, failureCSV, companyName, host),
+	}
+	return QualityGateDecision{
+		FindingID:           f.ID,
+		Status:              QualityGateNeedsRetestOrDocs,
+		Eligible:            true,
+		ReadyForHumanReview: false,
+		FailureCodes:        val.FailureCodes,
+		Gaps:                val.Gaps,
+		Report:              &doc,
+		Validation:          val,
+		ComplementationWork: work,
+	}
+}
+
+// reportOptionsFromFinding extracts optional structured version/impact hints
+// already documented in f.Report without fabricating absent values.
+func reportOptionsFromFinding(f *db.DBFinding) report.NCSCReportOptions {
+	opt := report.NCSCReportOptions{GeneratedAt: time.Now().UTC()}
+	if f == nil || strings.TrimSpace(f.Report) == "" {
+		return opt
+	}
+	for _, line := range strings.Split(f.Report, "\n") {
+		trim := strings.TrimSpace(line)
+		low := strings.ToLower(trim)
+		switch {
+		case opt.AffectedSoftwareVersion == "" && strings.HasPrefix(low, "affected software"):
+			if _, val, ok := strings.Cut(trim, ":"); ok {
+				opt.AffectedSoftwareVersion = strings.TrimSpace(strings.TrimPrefix(val, "**"))
+			}
+		case opt.AffectedSoftwareVersion == "" && strings.HasPrefix(low, "- **affected software"):
+			if _, val, ok := strings.Cut(trim, ":"); ok {
+				opt.AffectedSoftwareVersion = strings.TrimSpace(strings.TrimPrefix(val, "**"))
+			}
+		case opt.Impact == "" && strings.HasPrefix(low, "impact:"):
+			if _, val, ok := strings.Cut(trim, ":"); ok {
+				opt.Impact = strings.TrimSpace(val)
+			}
+		case opt.Impact == "" && strings.HasPrefix(low, "- **impact"):
+			if _, val, ok := strings.Cut(trim, ":"); ok {
+				opt.Impact = strings.TrimSpace(strings.TrimPrefix(val, "**"))
+			}
+		}
+	}
+	return opt
 }
 
 // SelectNextCVDWork picks the highest-priority in-scope work item for the
@@ -119,10 +378,18 @@ func SelectNextCVDWork(
 		}
 	}
 
-	// Priority 1: findings requiring retest (status=fixed or verification_status in unverified/blocked/cannot_confirm).
+	// Priority 1: findings requiring retest or quality-gate documentation complementation.
+	// Findings marked not_eligible are NEVER promoted to human review or scheduled here.
 	var retestCandidates []*CVDWorkItem
 	for _, f := range findings {
 		if f == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(f.EligibilityStatus), report.EligibilityNotEligible) ||
+			strings.EqualFold(strings.TrimSpace(f.QualityGateStatus), QualityGateNotEligible) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(f.QualityGateStatus), QualityGateReadyForHumanReview) {
 			continue
 		}
 		vs := strings.ToLower(strings.TrimSpace(f.VerificationStatus))
@@ -130,8 +397,9 @@ func SelectNextCVDWork(
 		if st == db.FindingFalsePositive || st == db.FindingIgnored || st == db.FindingDuplicate || st == db.FindingRiskAccepted {
 			continue
 		}
+		needsDocs := strings.EqualFold(strings.TrimSpace(f.QualityGateStatus), QualityGateNeedsRetestOrDocs)
 		needsRetest := vs == "unverified" || vs == "cannot_confirm" || vs == "cannot confirm" || st == db.FindingFixed
-		if !needsRetest {
+		if !needsRetest && !needsDocs {
 			continue
 		}
 		host := findingScopeHost(f, assetByID)
@@ -140,6 +408,22 @@ func SelectNextCVDWork(
 		}
 		key := fmt.Sprintf("finding:%d", f.ID)
 		if recentlyChecked(key) {
+			continue
+		}
+		if needsDocs {
+			codes := splitFailureCodes(f.QualityGateFailure)
+			retestCandidates = append(retestCandidates, &CVDWorkItem{
+				Kind:               CVDWorkDocumentation,
+				Priority:           1,
+				TargetKey:          key,
+				TargetHost:         host,
+				FindingID:          f.ID,
+				QualityGateFailure: codes,
+				Description: fmt.Sprintf("[CVD Quality-Gate Retest · %s] Complete missing evidence for finding #%d (%s) on %s",
+					companyName, f.ID, strings.TrimSpace(f.Name), host),
+				Goal: fmt.Sprintf("Finding #%d failed the NCSC-NL quality gate (quality_gate_failure: %s). Re-verify and complement the finding on authorized %s host %s under strict quiet CVD policy (<=2 req/s, identifiable User-Agent, non-destructive PoC only). Attach verbatim HTTP traffic evidence, reproducible PoC, software version, and concrete impact. Do not auto-submit.",
+					f.ID, strings.Join(codes, ", "), companyName, host),
+			})
 			continue
 		}
 		retestCandidates = append(retestCandidates, &CVDWorkItem{
@@ -337,6 +621,7 @@ func (sc *Scheduler) stepContinuousCVD() {
 
 	assets, _ := sc.pg.Assets().QueryByCompany(co.ID, "", 500, 0)
 	findings, _ := sc.pg.ListFindings(200)
+	sc.evaluateFindingsQualityGate(cfg.CompanyName, domains, findings)
 	checked := sc.loadCVDChecked()
 
 	item := SelectNextCVDWork(cfg.CompanyName, domains, assets, findings, checked, cfg.RecheckAfter, now)
@@ -392,4 +677,73 @@ func (sc *Scheduler) saveCVDChecked(in map[string]time.Time) {
 	if b, err := json.Marshal(m); err == nil {
 		_ = sc.pg.SetSchedState(schedKeyCVDChecked, string(b))
 	}
+}
+
+func (sc *Scheduler) evaluateFindingsQualityGate(companyName string, allowedDomains []string, findings []*db.DBFinding) {
+	if sc == nil || sc.s == nil {
+		return
+	}
+	rules, _ := report.LoadStrictVDPRules(filepath.Join("scripts", "submission_review", "rules", "strict-vdp.json"))
+	tracker := sc.s.qualityGateTracker()
+	for _, f := range findings {
+		if f == nil {
+			continue
+		}
+		if strings.EqualFold(f.QualityGateStatus, QualityGateReadyForHumanReview) {
+			tracker.Record(QualityGateDecision{
+				FindingID:           f.ID,
+				Status:              QualityGateReadyForHumanReview,
+				Eligible:            true,
+				ReadyForHumanReview: true,
+			})
+			continue
+		}
+		// Load full report + bound traffic for verified findings before gating.
+		target := f
+		if sc.pg != nil && strings.EqualFold(strings.TrimSpace(f.VerificationStatus), "verified") {
+			if full, err := sc.pg.GetFinding(f.ID); err == nil && full != nil {
+				target = full
+			}
+			if ft, err := sc.pg.GetFindingTraffic(sc.s.ctx, f.ID); err == nil && ft != nil {
+				target.TrafficBindings = ft.Bindings
+			}
+		}
+		dec := EvaluateFindingQualityGate(companyName, allowedDomains, target, reportOptionsFromFinding(target), rules, "")
+		tracker.Record(dec)
+		f.QualityGateStatus = dec.Status
+		f.QualityGateFailure = strings.Join(dec.FailureCodes, ",")
+		if !dec.Eligible {
+			f.EligibilityStatus = report.EligibilityNotEligible
+			f.EligibilityReason = dec.EligibilityReason
+			if sc.pg != nil {
+				_ = sc.pg.UpdateFindingEligibility(f.ID, report.EligibilityNotEligible, dec.EligibilityReason)
+				_ = sc.pg.UpdateFindingQualityGate(f.ID, QualityGateNotEligible, nil)
+			}
+			continue
+		}
+		if sc.pg != nil {
+			_ = sc.pg.UpdateFindingEligibility(f.ID, report.EligibilityEligible, "")
+			_ = sc.pg.UpdateFindingQualityGate(f.ID, dec.Status, dec.FailureCodes)
+		}
+	}
+}
+
+func (s *Server) qualityGateTracker() *cvdQualityGateTracker {
+	s.cvdQualityGateMu.Lock()
+	defer s.cvdQualityGateMu.Unlock()
+	if s.cvdQualityGate == nil {
+		s.cvdQualityGate = newCVDQualityGateTracker()
+	}
+	return s.cvdQualityGate
+}
+
+// handleCVDQualityGateStats serves GET /api/cvd/quality-gate/stats.
+func (s *Server) handleCVDQualityGateStats(w http.ResponseWriter, r *http.Request) {
+	tr := s.qualityGateTracker()
+	if s.m != nil && s.m.pg != nil {
+		if findings, err := s.m.pg.ListFindings(500); err == nil {
+			tr.HydrateFromFindings(findings)
+		}
+	}
+	writeJSON(w, http.StatusOK, tr.Snapshot())
 }

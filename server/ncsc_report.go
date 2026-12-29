@@ -34,6 +34,15 @@ func (s *Server) handleFindingNCSCReport(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 404, "finding not found")
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(f.EligibilityStatus), report.EligibilityNotEligible) &&
+		r.URL.Query().Get("include_ineligible") != "1" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"error":              "finding is marked not_eligible for NCSC-NL CVD submission",
+			"eligibility_status": f.EligibilityStatus,
+			"eligibility_reason": f.EligibilityReason,
+		})
+		return
+	}
 	if ft, err := pg.GetFindingTraffic(r.Context(), id); err == nil && ft != nil {
 		f.TrafficBindings = ft.Bindings
 	}
@@ -59,12 +68,16 @@ func (s *Server) handleFindingNCSCReport(w http.ResponseWriter, r *http.Request)
 		bodies[b.ID] = pair
 	}
 
-	doc := report.BuildNCSCReport(f, report.NCSCReportOptions{
-		AffectedSoftwareVersion: r.URL.Query().Get("version"),
-		Impact:                  r.URL.Query().Get("impact"),
-		TrafficBodies:           bodies,
-		GeneratedAt:             time.Now().UTC(),
-	})
+	opt := reportOptionsFromFinding(f)
+	if v := strings.TrimSpace(r.URL.Query().Get("version")); v != "" {
+		opt.AffectedSoftwareVersion = v
+	}
+	if imp := strings.TrimSpace(r.URL.Query().Get("impact")); imp != "" {
+		opt.Impact = imp
+	}
+	opt.TrafficBodies = bodies
+	opt.GeneratedAt = time.Now().UTC()
+	doc := report.BuildNCSCReport(f, opt)
 
 	// Optional structural validation against strict-vdp.json when present next to workspace.
 	var validation *report.NCSCValidationResult
@@ -75,7 +88,14 @@ func (s *Server) handleFindingNCSCReport(w http.ResponseWriter, r *http.Request)
 
 	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))) {
 	case "json":
-		out := map[string]any{"report": doc}
+		out := map[string]any{
+			"report":                 doc,
+			"eligibility_status":     f.EligibilityStatus,
+			"eligibility_reason":     f.EligibilityReason,
+			"quality_gate_status":    f.QualityGateStatus,
+			"quality_gate_failure":   splitFailureCodes(f.QualityGateFailure),
+			"ready_for_human_review": strings.EqualFold(f.QualityGateStatus, QualityGateReadyForHumanReview) || (validation != nil && validation.Ready),
+		}
 		if validation != nil {
 			out["validation"] = validation
 		}

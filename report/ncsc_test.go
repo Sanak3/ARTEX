@@ -180,3 +180,92 @@ func TestCVDDryRunEndToEndControlledLab(t *testing.T) {
 		t.Fatalf("rejected/unverified finding should fail strict-vdp validation, got %+v", badVerdict)
 	}
 }
+
+func TestValidateNCSCReport_RejectsMissingRequiredFields(t *testing.T) {
+	rulesPath := filepath.Join("..", "scripts", "submission_review", "rules", "strict-vdp.json")
+	rules, err := LoadStrictVDPRules(rulesPath)
+	if err != nil {
+		t.Fatalf("LoadStrictVDPRules: %v", err)
+	}
+	baseReport := func() NCSCReport {
+		return NCSCReport{
+			SchemaVersion:           "ncsc-nl-cvd-v1",
+			PolicyReference:         "NCSC-NL Coordinated Vulnerability Disclosure (Rijksoverheid)",
+			ReviewRequired:          true,
+			AutoSubmitAllowed:       false,
+			FindingID:               77,
+			Title:                   "Remote Command Injection in Export Service",
+			VulnClass:               "rce",
+			Severity:                "critical",
+			VerificationStatus:      "verified",
+			PoELevel:                4,
+			AffectedHost:            "portal.rijksoverheid.nl",
+			AffectedSoftwareVersion: "ExportService 3.1.2",
+			Summary:                 "Unauthenticated command injection executes benign id command.",
+			ProofOfConcept:          "GET /export?fmt=;id HTTP/1.1\nHost: portal.rijksoverheid.nl",
+			Impact:                  "Unauthenticated remote code execution as www-data on portal.rijksoverheid.nl.",
+			Proportionality:         DefaultProportionalityStatement,
+			TrafficEvidence: []NCSCTrafficEvidence{
+				{
+					BindingID:       1,
+					Role:            "proof",
+					Method:          "GET",
+					URL:             "https://portal.rijksoverheid.nl/export?fmt=;id",
+					Status:          200,
+					RequestHead:     "GET /export?fmt=;id HTTP/1.1\r\nHost: portal.rijksoverheid.nl",
+					ResponseHead:    "HTTP/1.1 200 OK",
+					ResponseExcerpt: "uid=33(www-data)",
+				},
+			},
+		}
+	}
+
+	if v := ValidateNCSCReport(baseReport(), rules); !v.Ready || len(v.FailureCodes) != 0 {
+		t.Fatalf("baseline report should pass, got %+v", v)
+	}
+
+	containsCode := func(codes []string, want string) bool {
+		for _, c := range codes {
+			if c == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("missing PoC", func(t *testing.T) {
+		r := baseReport()
+		r.ProofOfConcept = ""
+		v := ValidateNCSCReport(r, rules)
+		if v.Ready || !containsCode(v.FailureCodes, FailPoCNotReproducible) {
+			t.Fatalf("expected %s, got %+v", FailPoCNotReproducible, v)
+		}
+	})
+
+	t.Run("missing impact", func(t *testing.T) {
+		r := baseReport()
+		r.Impact = ""
+		v := ValidateNCSCReport(r, rules)
+		if v.Ready || !containsCode(v.FailureCodes, FailImpactNotStated) {
+			t.Fatalf("expected %s, got %+v", FailImpactNotStated, v)
+		}
+	})
+
+	t.Run("missing traffic evidence completely", func(t *testing.T) {
+		r := baseReport()
+		r.TrafficEvidence = nil
+		v := ValidateNCSCReport(r, rules)
+		if v.Ready || !containsCode(v.FailureCodes, FailMissingLiteralTrafficQuote) {
+			t.Fatalf("expected %s, got %+v", FailMissingLiteralTrafficQuote, v)
+		}
+	})
+
+	t.Run("traffic evidence without literal quotes", func(t *testing.T) {
+		r := baseReport()
+		r.TrafficEvidence = []NCSCTrafficEvidence{{BindingID: 1, Role: "proof", Method: "GET", URL: "https://portal.rijksoverheid.nl/export", Status: 200}}
+		v := ValidateNCSCReport(r, rules)
+		if v.Ready || !containsCode(v.FailureCodes, FailMissingLiteralTrafficQuote) {
+			t.Fatalf("expected %s, got %+v", FailMissingLiteralTrafficQuote, v)
+		}
+	})
+}

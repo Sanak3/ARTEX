@@ -230,12 +230,26 @@ type StrictVDPRules struct {
 	FormatRequirements map[string]string `json:"format_requirements"`
 }
 
+// Machine-readable failure codes produced by ValidateNCSCReport and consumed by
+// the CVD scheduler quality gate.
+const (
+	FailHumanReviewGuard            = "human_review_guard_violated"
+	FailPoCNotReproducible          = "poc_not_reproducible"
+	FailMissingAffectedHost         = "missing_affected_host"
+	FailMissingSoftwareVersion      = "missing_software_version"
+	FailMissingLiteralTrafficQuote  = "missing_literal_traffic_citation"
+	FailImpactNotStated             = "impact_not_stated"
+	FailMissingProportionality      = "missing_proportionality"
+	FailRejectedVulnClass           = "rejected_vuln_class"
+)
+
 // NCSCValidationResult summarizes deterministic pre-submission checks aligned
 // with scripts/submission_review/rules/strict-vdp.json.
 type NCSCValidationResult struct {
-	Ready    bool     `json:"ready"`
-	RulesVer string   `json:"rules_version,omitempty"`
-	Gaps     []string `json:"gaps,omitempty"`
+	Ready        bool     `json:"ready"`
+	RulesVer     string   `json:"rules_version,omitempty"`
+	Gaps         []string `json:"gaps,omitempty"`
+	FailureCodes []string `json:"failure_codes,omitempty"`
 }
 
 // LoadStrictVDPRules reads and parses a strict-vdp.json rules file.
@@ -255,25 +269,32 @@ func LoadStrictVDPRules(path string) (StrictVDPRules, error) {
 // completeness checks against rules (typically scripts/submission_review/rules/strict-vdp.json).
 func ValidateNCSCReport(r NCSCReport, rules StrictVDPRules) NCSCValidationResult {
 	res := NCSCValidationResult{RulesVer: rules.Version}
-	addGap := func(msg string) { res.Gaps = append(res.Gaps, msg) }
+	seenCode := map[string]bool{}
+	addGap := func(code, msg string) {
+		res.Gaps = append(res.Gaps, msg)
+		if code != "" && !seenCode[code] {
+			seenCode[code] = true
+			res.FailureCodes = append(res.FailureCodes, code)
+		}
+	}
 
 	if !r.ReviewRequired || r.AutoSubmitAllowed {
-		addGap("human review must be required and auto-submission disabled")
+		addGap(FailHumanReviewGuard, "human review must be required and auto-submission disabled")
 	}
 	if !strings.EqualFold(r.VerificationStatus, "verified") {
-		addGap(fmt.Sprintf("finding verification_status is %q; only verified findings are ready for NCSC submission", r.VerificationStatus))
+		addGap(FailPoCNotReproducible, fmt.Sprintf("finding verification_status is %q; only verified findings are ready for NCSC submission", r.VerificationStatus))
 	}
 	if strings.TrimSpace(r.AffectedHost) == "" {
-		addGap("missing affected host/system")
+		addGap(FailMissingAffectedHost, "missing affected host/system")
 	}
 	if strings.TrimSpace(r.AffectedSoftwareVersion) == "" {
-		addGap("missing affected software/version (required by strict-vdp format_requirements.version)")
+		addGap(FailMissingSoftwareVersion, "missing affected software/version (required by strict-vdp format_requirements.version)")
 	}
 	if strings.TrimSpace(r.ProofOfConcept) == "" {
-		addGap("missing non-destructive Proof of Concept")
+		addGap(FailPoCNotReproducible, "missing non-destructive Proof of Concept")
 	}
 	if len(r.TrafficEvidence) == 0 {
-		addGap("missing captured HTTP traffic evidence bound to finding")
+		addGap(FailMissingLiteralTrafficQuote, "missing captured HTTP traffic evidence bound to finding")
 	} else {
 		hasQuote := false
 		for _, ev := range r.TrafficEvidence {
@@ -283,14 +304,14 @@ func ValidateNCSCReport(r NCSCReport, rules StrictVDPRules) NCSCValidationResult
 			}
 		}
 		if !hasQuote {
-			addGap("attached traffic evidence lacks request/response verbatim quotes")
+			addGap(FailMissingLiteralTrafficQuote, "attached traffic evidence lacks request/response verbatim quotes")
 		}
 	}
 	if strings.TrimSpace(r.Impact) == "" {
-		addGap("missing concrete measured impact")
+		addGap(FailImpactNotStated, "missing concrete measured impact")
 	}
 	if strings.TrimSpace(r.Proportionality) == "" {
-		addGap("missing CVD proportionality compliance statement")
+		addGap(FailMissingProportionality, "missing CVD proportionality compliance statement")
 	}
 
 	// Reject clearly excluded classes listed in strict-vdp.json.
@@ -315,7 +336,7 @@ func ValidateNCSCReport(r NCSCReport, rules StrictVDPRules) NCSCValidationResult
 		{"denial of service", "DoS testing"},
 	} {
 		if strings.Contains(hay, pat.needle) {
-			addGap(fmt.Sprintf("finding class/title matches strict-vdp rejected class (%s)", pat.label))
+			addGap(FailRejectedVulnClass, fmt.Sprintf("finding class/title matches strict-vdp rejected class (%s)", pat.label))
 			break
 		}
 	}
