@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/report"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -314,4 +316,96 @@ var findingBrowserXSSRe = regexp.MustCompile(` xss | cross site scripting | cwe 
 func FindingRunsInBrowser(vulnClass, summary string) bool {
 	claim := " " + strings.ReplaceAll(normalizeFingerprintToken(vulnClass+" "+summary), "_", " ") + " "
 	return findingBrowserXSSRe.MatchString(claim)
+}
+
+// FindingEligibilityStore is the persistence and exploration-graph seam used by
+// EvaluateFindingEligibility to mark a finding eligible or not_eligible without
+// deleting it.
+type FindingEligibilityStore interface {
+	UpdateFindingEligibility(findingID int64, status, reason string) error
+	AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error)
+	Link(fromID int64, rel string, toID int64) error
+}
+
+// FindingEligibilityDecision captures the outcome of running the NCSC-NL CVD
+// eligibility filter on a finding.
+type FindingEligibilityDecision struct {
+	FindingID          int64  `json:"finding_id"`
+	NodeID             int64  `json:"node_id,omitempty"`
+	Eligible           bool   `json:"eligible"`
+	EligibilityStatus  string `json:"eligibility_status"`
+	EligibilityReason  string `json:"eligibility_reason,omitempty"`
+	CandidateForReport bool   `json:"candidate_for_report"`
+	EffectiveSeverity  string `json:"effective_severity,omitempty"`
+	GraphEdgeRel       string `json:"graph_edge_rel,omitempty"`
+	DecisionNodeID     int64  `json:"decision_node_id,omitempty"`
+}
+
+// EvaluateFindingEligibility runs report.IsNCSCEligible against f, persists
+// eligibility_status/eligibility_reason when store is provided, records the
+// decision in the exploration graph (yields for informational not_eligible
+// findings, proves for eligible report candidates), and emits an audit log.
+// Ineligible findings are NEVER deleted — they remain retained as informational
+// graph/DB records so an operator can review or override them manually.
+func EvaluateFindingEligibility(f report.Finding, findingID, nodeID int64, origin string, store FindingEligibilityStore) FindingEligibilityDecision {
+	eligible, reason := report.IsNCSCEligible(f)
+	dec := FindingEligibilityDecision{
+		FindingID:          findingID,
+		NodeID:             nodeID,
+		Eligible:           eligible,
+		EligibilityStatus:  report.EligibilityEligible,
+		EligibilityReason:  reason,
+		CandidateForReport: eligible,
+		EffectiveSeverity:  strings.TrimSpace(f.Severity),
+		GraphEdgeRel:       db.RelProves,
+	}
+	if !eligible {
+		dec.EligibilityStatus = report.EligibilityNotEligible
+		dec.EffectiveSeverity = "informational"
+		dec.GraphEdgeRel = db.RelYields
+	}
+
+	slog.Info("cvd_finding_eligibility_evaluated",
+		"finding_id", findingID,
+		"node_id", nodeID,
+		"eligible", dec.Eligible,
+		"eligibility_status", dec.EligibilityStatus,
+		"eligibility_reason", dec.EligibilityReason,
+		"candidate_for_report", dec.CandidateForReport,
+		"effective_severity", dec.EffectiveSeverity,
+		"edge_rel", dec.GraphEdgeRel,
+		"origin", origin,
+	)
+
+	if store != nil {
+		if findingID > 0 {
+			if err := store.UpdateFindingEligibility(findingID, dec.EligibilityStatus, dec.EligibilityReason); err != nil {
+				slog.Warn("cvd_finding_eligibility_persist_failed", "finding_id", findingID, "error", err)
+			}
+		}
+		if nodeID > 0 {
+			payload := map[string]any{
+				"kind":                 "ncsc_eligibility_decision",
+				"finding_id":           findingID,
+				"finding_node_id":      nodeID,
+				"eligibility_status":   dec.EligibilityStatus,
+				"eligibility_reason":   dec.EligibilityReason,
+				"candidate_for_report": dec.CandidateForReport,
+				"effective_severity":   dec.EffectiveSeverity,
+			}
+			state := "confirmed"
+			if !eligible {
+				state = "informational"
+			}
+			if decNodeID, err := store.AddNode(db.KindFact, payload, 1, state, origin, nil); err == nil {
+				dec.DecisionNodeID = decNodeID
+				if err := store.Link(nodeID, dec.GraphEdgeRel, decNodeID); err != nil {
+					slog.Warn("cvd_finding_eligibility_link_failed", "from", nodeID, "rel", dec.GraphEdgeRel, "to", decNodeID, "error", err)
+				}
+			} else {
+				slog.Warn("cvd_finding_eligibility_node_failed", "finding_id", findingID, "error", err)
+			}
+		}
+	}
+	return dec
 }

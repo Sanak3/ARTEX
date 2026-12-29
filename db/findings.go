@@ -97,6 +97,11 @@ type DBFinding struct {
 	Counterevidence     string // what was tested and did not work; optional, "" = not given
 	ConfidenceRationale string // why the conclusion holds; optional, "" = not given
 	CVSSVector          string // canonical CVSS v3.1 base vector; "" = none (NULL). Score/rating are derived, never stored.
+
+	EligibilityStatus  string // "", "eligible", "not_eligible" (NCSC-NL CVD filter)
+	EligibilityReason  string // machine-readable + human reason when not_eligible
+	QualityGateStatus  string // "", "ready_for_human_review", "needs_retest_or_docs", "not_eligible"
+	QualityGateFailure string // comma-separated failure codes from ValidateNCSCReport
 }
 
 // Finding triage states (findings.status).
@@ -235,6 +240,8 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
 	       f.poe_level, COALESCE(f.verification_status, 'unverified'), COALESCE(f.verification_note, ''),
 	       f.counterevidence, f.confidence_rationale, COALESCE(f.cvss_vector, ''),
+	       COALESCE(f.eligibility_status, ''), COALESCE(f.eligibility_reason, ''),
+	       COALESCE(f.quality_gate_status, ''), COALESCE(f.quality_gate_failure, ''),
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
 
 // scanFindings materializes rows selected via findingSelectCols.
@@ -248,7 +255,7 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.CVSSVector, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.CVSSVector, &f.EligibilityStatus, &f.EligibilityReason, &f.QualityGateStatus, &f.QualityGateFailure, &f.TrafficCount); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -727,7 +734,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.CVSSVector, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.CVSSVector, &f.EligibilityStatus, &f.EligibilityReason, &f.QualityGateStatus, &f.QualityGateFailure, &f.TrafficCount, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -948,7 +955,7 @@ func (d *DB) GetFindingContext(ctx context.Context, id int64) (*DBFinding, error
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.CVSSVector, &f.TrafficCount, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.CVSSVector, &f.EligibilityStatus, &f.EligibilityReason, &f.QualityGateStatus, &f.QualityGateFailure, &f.TrafficCount, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -958,6 +965,32 @@ func (d *DB) GetFindingContext(ctx context.Context, id int64) (*DBFinding, error
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 	f.Name = ResolveFindingName(f.Name, f.Summary, f.VulnClass)
 	return f, nil
+}
+
+// UpdateFindingEligibility persists the NCSC-NL eligibility decision on a
+// finding without deleting it so operators can audit not_eligible records.
+func (d *DB) UpdateFindingEligibility(id int64, status, reason string) error {
+	_, err := d.Exec(
+		`UPDATE findings SET eligibility_status = $1, eligibility_reason = $2 WHERE id = $3`,
+		strings.TrimSpace(status), strings.TrimSpace(reason), id,
+	)
+	return err
+}
+
+// UpdateFindingQualityGate persists the CVD quality-gate status and failure
+// codes on a finding.
+func (d *DB) UpdateFindingQualityGate(id int64, status string, failureCodes []string) error {
+	clean := make([]string, 0, len(failureCodes))
+	for _, c := range failureCodes {
+		if s := strings.TrimSpace(c); s != "" {
+			clean = append(clean, s)
+		}
+	}
+	_, err := d.Exec(
+		`UPDATE findings SET quality_gate_status = $1, quality_gate_failure = $2 WHERE id = $3`,
+		strings.TrimSpace(status), strings.Join(clean, ","), id,
+	)
+	return err
 }
 
 // DeleteFinding removes a finding entirely: the standalone findings row and its

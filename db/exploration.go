@@ -220,6 +220,15 @@ func (d *DB) Exploration(id int64) *ExplorationStore { return &ExplorationStore{
 
 func (s *ExplorationStore) ID() int64 { return s.expID }
 
+// UpdateFindingEligibility delegates to the backing DB to store NCSC-NL CVD
+// eligibility metadata on a finding without deleting it.
+func (s *ExplorationStore) UpdateFindingEligibility(findingID int64, status, reason string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.UpdateFindingEligibility(findingID, status, reason)
+}
+
 // Root returns the exploration's description and goal.
 func (s *ExplorationStore) Root() (description, goal string, err error) {
 	var d sql.NullString

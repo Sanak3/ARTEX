@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/report"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -155,5 +157,124 @@ func TestDiffIdentityRespectsReporterBindingSwitch(t *testing.T) {
 		if (len(tools) == 1) != enabled {
 			t.Fatalf("reporter diff tool visibility ignored binding switch %v", enabled)
 		}
+	}
+}
+
+type fakeEligibilityStore struct {
+	nextNodeID int64
+	statuses   map[int64]string
+	reasons    map[int64]string
+	nodes      map[int64]map[string]any
+	edges      []struct {
+		from int64
+		rel  string
+		to   int64
+	}
+}
+
+func newFakeEligibilityStore() *fakeEligibilityStore {
+	return &fakeEligibilityStore{
+		nextNodeID: 100,
+		statuses:   map[int64]string{},
+		reasons:    map[int64]string{},
+		nodes:      map[int64]map[string]any{},
+	}
+}
+
+func (s *fakeEligibilityStore) UpdateFindingEligibility(findingID int64, status, reason string) error {
+	s.statuses[findingID] = status
+	s.reasons[findingID] = reason
+	return nil
+}
+
+func (s *fakeEligibilityStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
+	s.nextNodeID++
+	cp := map[string]any{"_kind": kind, "_state": state, "_origin": origin}
+	for k, v := range payload {
+		cp[k] = v
+	}
+	s.nodes[s.nextNodeID] = cp
+	return s.nextNodeID, nil
+}
+
+func (s *fakeEligibilityStore) Link(fromID int64, rel string, toID int64) error {
+	s.edges = append(s.edges, struct {
+		from int64
+		rel  string
+		to   int64
+	}{from: fromID, rel: rel, to: toID})
+	return nil
+}
+
+func TestEvaluateFindingEligibility_WorkflowIntegration(t *testing.T) {
+	store := newFakeEligibilityStore()
+
+	// Case 1: exposed software version without exploit -> not_eligible, preserved as informational, yields edge.
+	versionFinding := report.Finding{
+		ID:                  11,
+		Title:               "Exposed software version in Server header (Apache/2.4.57)",
+		VulnClass:           "version_disclosure",
+		Severity:            "low",
+		Summary:             "HTTP response header exposes Apache/2.4.57 version string.",
+		Evidence:            "HTTP/1.1 200 OK\nServer: Apache/2.4.57",
+		AffectedHost:        "www.rijksoverheid.nl",
+		CompanyScope:        "NCSC-NL",
+		AllowedScopeDomains: []string{"rijksoverheid.nl"},
+		PoELevel:            1,
+	}
+	dec1 := EvaluateFindingEligibility(versionFinding, 11, 501, "worker-1", store)
+	if dec1.Eligible || dec1.CandidateForReport {
+		t.Fatalf("exposed version must not be eligible: %+v", dec1)
+	}
+	if dec1.EligibilityStatus != report.EligibilityNotEligible {
+		t.Fatalf("got status %q, want %q", dec1.EligibilityStatus, report.EligibilityNotEligible)
+	}
+	if dec1.EffectiveSeverity != "informational" {
+		t.Fatalf("expected informational downgrade, got %q", dec1.EffectiveSeverity)
+	}
+	if dec1.GraphEdgeRel != db.RelYields {
+		t.Fatalf("expected yields edge for informational finding, got %q", dec1.GraphEdgeRel)
+	}
+	if store.statuses[11] != report.EligibilityNotEligible || !strings.HasPrefix(store.reasons[11], report.ReasonExposedMetadataWithoutExploit) {
+		t.Fatalf("persisted status=%q reason=%q", store.statuses[11], store.reasons[11])
+	}
+	if len(store.edges) != 1 || store.edges[0].from != 501 || store.edges[0].rel != db.RelYields || store.edges[0].to != dec1.DecisionNodeID {
+		t.Fatalf("unexpected graph edges for ineligible finding: %+v", store.edges)
+	}
+
+	// Case 2: benign RCE PoC on in-scope Rijksoverheid endpoint -> eligible, proves edge.
+	rceFinding := report.Finding{
+		ID:                  12,
+		Title:               "Remote Code Execution via command injection in report generator",
+		VulnClass:           "rce",
+		Severity:            "critical",
+		Summary:             "Unauthenticated command injection executes benign `id` command on portal.rijksoverheid.nl.",
+		Evidence:            "POST /api/export format=';id' -> uid=33(www-data) gid=33(www-data)",
+		ProofOfConcept:      "curl -s -X POST https://portal.rijksoverheid.nl/api/export -d 'format=;id'",
+		Impact:              "Unauthenticated remote code execution as www-data on a Rijksoverheid system.",
+		AffectedHost:        "portal.rijksoverheid.nl",
+		CompanyScope:        "NCSC-NL",
+		AllowedScopeDomains: []string{"rijksoverheid.nl"},
+		VerificationStatus:  "verified",
+		RetestVerdict:       "reproduced",
+		PoELevel:            4,
+		TrafficCount:        2,
+		ExploitDemonstrated: true,
+	}
+	dec2 := EvaluateFindingEligibility(rceFinding, 12, 502, "worker-1", store)
+	if !dec2.Eligible || !dec2.CandidateForReport {
+		t.Fatalf("benign RCE PoC in scope must be eligible: %+v", dec2)
+	}
+	if dec2.EligibilityStatus != report.EligibilityEligible {
+		t.Fatalf("got status %q, want %q", dec2.EligibilityStatus, report.EligibilityEligible)
+	}
+	if dec2.GraphEdgeRel != db.RelProves {
+		t.Fatalf("expected proves edge for eligible finding, got %q", dec2.GraphEdgeRel)
+	}
+	if store.statuses[12] != report.EligibilityEligible {
+		t.Fatalf("persisted status=%q, want eligible", store.statuses[12])
+	}
+	if len(store.edges) != 2 || store.edges[1].from != 502 || store.edges[1].rel != db.RelProves || store.edges[1].to != dec2.DecisionNodeID {
+		t.Fatalf("unexpected graph edges for eligible finding: %+v", store.edges)
 	}
 }

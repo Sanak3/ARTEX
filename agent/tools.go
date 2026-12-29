@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -19,8 +21,10 @@ import (
 
 	"github.com/Autumn-27/artex/cvss"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/knowledge"
+	"github.com/Autumn-27/artex/report"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -3214,10 +3218,42 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			ImpactCheck    string `json:"impact_check,omitempty"`
 			DecoyCheck     string `json:"decoy_check,omitempty"`
 
-			Repair           *pocRepair       `json:"repair,omitempty"`
-			CapabilityGrants []map[string]any `json:"capability_grants,omitempty"`
-			CVSSError        string           `json:"cvss_error,omitempty"`
+			Repair             *pocRepair       `json:"repair,omitempty"`
+			CapabilityGrants   []map[string]any `json:"capability_grants,omitempty"`
+			CVSSError          string           `json:"cvss_error,omitempty"`
+			EligibilityStatus  string           `json:"eligibility_status,omitempty"`
+			EligibilityReason  string           `json:"eligibility_reason,omitempty"`
+			CandidateForReport *bool            `json:"candidate_for_report,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound", CapabilityGrants: granted, CVSSError: cvssErrorWithOutcome(cvssErr, false)}
+		if strictCo := strings.TrimSpace(os.Getenv("ARTEX_STRICT_SCOPE_COMPANY")); strictCo != "" || egress.StrictCVDMode() {
+			if strictCo == "" {
+				strictCo = "NCSC-NL"
+			}
+			host := ""
+			for _, b := range recorded.Traffic.Bindings {
+				if u, perr := url.Parse(b.Snapshot.URL); perr == nil && u.Hostname() != "" {
+					host = u.Hostname()
+					break
+				}
+			}
+			nf := report.Finding{
+				ID:             recorded.FindingID,
+				Title:          input.Name,
+				VulnClass:      input.VulnClass,
+				Severity:       input.Severity,
+				Summary:        input.Summary,
+				Evidence:       input.Evidence,
+				ProofOfConcept: input.Evidence,
+				AffectedHost:   host,
+				CompanyScope:   strictCo,
+				TrafficCount:   len(recorded.Traffic.Bindings),
+			}
+			dec := EvaluateFindingEligibility(nf, recorded.FindingID, recorded.NodeID, t.worker, t.ts)
+			result.EligibilityStatus = dec.EligibilityStatus
+			result.EligibilityReason = dec.EligibilityReason
+			cand := dec.CandidateForReport
+			result.CandidateForReport = &cand
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). The reporter agent binds matching HTTP traffic asynchronously (check get_finding_traffic), or traffic can be bound on the findings page; do not call bind_finding_traffic (reporter-only) and do not create the finding again. For non-HTTP goals, prove the goal with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message."
