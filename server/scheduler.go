@@ -52,6 +52,7 @@ func (sc *Scheduler) Run(ctx context.Context) {
 		case <-t.C:
 			sc.s.reconcileConcurrency() // concurrency cap: start queued tasks as free slots appear
 			sc.step()
+			sc.stepContinuousCVD()
 		}
 	}
 }

@@ -20,15 +20,16 @@
     "Open redirects without a chained high-impact authentication/token leak",
     "Self-XSS, clickjacking on non-sensitive pages, or CSRF on unauthenticated/low-impact forms",
     "Absence of rate limiting, brute-force tests, or any Denial of Service (DoS) testing",
-    "Automated scanner output without manual verification and a concrete, non-destructive Proof of Concept"
+    "Automated scanner output without manual verification and a concrete, non-destructive Proof of Concept",
+    "Purely theoretical, speculative, or informational findings without demonstrated real-world security impact or a reproducible exploit"
   ],
   "format_requirements": {
     "language": "English",
     "version": "the latest released version of the component at the time of writing",
     "poc_perspective": "remote attacker over HTTP; steps a third party can follow end to end; the full PoC lives in the report body, not only in attachments",
     "consolidation": "multiple findings of the same type go into ONE report",
-    "impact": "quantified with its denominator or a concrete demonstrated attacker outcome",
-    "proportionality_compliance": "Proportionality compliance: PoC must stop at the minimum necessary proof (never bulk-download databases or modify production data)"
+    "impact": "quantified with its denominator or a concrete demonstrated attacker outcome (no purely theoretical or hypothetical impact claims)",
+    "proportionality_compliance": "Proportionality compliance: PoC must be strictly proportional to minimal impact and stop at the minimum necessary proof (never bulk-download databases, access more than 1 masked record, or modify production data)"
   },
   "risk_notes": [
     "actions exceeding proportionality (bulk data exfiltration, destructive payloads, DoS, or lateral movement) void CVD safe harbor",

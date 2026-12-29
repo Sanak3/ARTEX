@@ -118,6 +118,10 @@ type Server struct {
 	// (saving an unrelated profile, flipping a setting) must not erase what we
 	// learned about which backends are out of credit / rate-limited.
 	llmHealth *llmpool.Registry
+	// llmDailyBudget enforces an optional process-wide UTC-day token cap
+	// (ARTEX_GEMINI_DAILY_TOKEN_BUDGET / config.json llm_routing.daily_token_budget)
+	// so 24/7 operation cannot consume unbounded Gemini quota.
+	llmDailyBudget *llmpool.DailyTokenBudget
 
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
@@ -164,7 +168,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+		llmDailyBudget: newDailyLLMBudget(),
+		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		loginLimit: newLoginLimiter(time.Now)}
 	for _, o := range opts {
 		o(s)
@@ -477,6 +482,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Unlock()
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
+		prov = s.llmDailyBudget.Wrap(prov)
 	}
 	s.cfgMu.Lock()
 	s.llmDirect = prov
@@ -614,6 +620,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
+	prov = s.llmDailyBudget.Wrap(prov)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()
@@ -795,6 +802,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
 	s.registerFindingTraffic(mux)
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
+	mux.HandleFunc("GET /api/exploration/findings/{id}/ncsc-report", s.handleFindingNCSCReport)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
@@ -3719,6 +3727,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var noise egress.Profile
 	if req.NoiseProfile != nil {
 		var ok bool
+		if egress.StrictCVDMode() && strings.EqualFold(strings.TrimSpace(*req.NoiseProfile), "aggressive") {
+			writeErr(w, 400, `noise_profile "aggressive" is forbidden in strict CVD mode; use quiet or balanced`)
+			return
+		}
 		if noise, ok = egress.ProfileByName(*req.NoiseProfile); !ok {
 			writeErr(w, 400, "noise_profile must be off, quiet, balanced or aggressive")
 			return
