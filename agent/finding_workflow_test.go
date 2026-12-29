@@ -278,3 +278,50 @@ func TestEvaluateFindingEligibility_WorkflowIntegration(t *testing.T) {
 		t.Fatalf("unexpected graph edges for eligible finding: %+v", store.edges)
 	}
 }
+
+// TestFindingEligibilityOverride_DoesNotSkipQualityGate verifies that manually
+// promoting a previously not_eligible finding via operator_override keeps the
+// strict-vdp quality gate mandatory (ValidateNCSCReport still rejects missing
+// PoC/traffic/impact until evidence is completed).
+func TestFindingEligibilityOverride_DoesNotSkipQualityGate(t *testing.T) {
+	store := newFakeEligibilityStore()
+	f := report.Finding{
+		ID:                  21,
+		Title:               "Exposed software version with suspected chain",
+		VulnClass:           "version_disclosure",
+		Severity:            "low",
+		Summary:             "Response header exposes legacy build.",
+		Evidence:            "HTTP/1.1 200 OK\nServer: LegacyApp/1.0",
+		AffectedHost:        "portal.rijksoverheid.nl",
+		CompanyScope:        "NCSC-NL",
+		AllowedScopeDomains: []string{"rijksoverheid.nl"},
+		PoELevel:            1,
+	}
+	dec := EvaluateFindingEligibility(f, 21, 601, "worker-1", store)
+	if dec.Eligible || store.statuses[21] != report.EligibilityNotEligible {
+		t.Fatalf("expected initial not_eligible, got dec=%+v status=%q", dec, store.statuses[21])
+	}
+
+	// Simulate operator manual override promoting eligibility only (not quality_gate_status).
+	if err := store.UpdateFindingEligibility(21, report.EligibilityEligible, "operator_override: confirmed exploit chain"); err != nil {
+		t.Fatalf("UpdateFindingEligibility: %v", err)
+	}
+
+	// Next pass must still validate the report via ValidateNCSCReport: missing
+	// verified status, traffic quotes, and impact must fail the quality gate.
+	doc := report.BuildNCSCReport(&db.DBFinding{
+		ID:                 21,
+		Name:               f.Title,
+		VulnClass:          "rce",
+		Severity:           "high",
+		Summary:            f.Summary,
+		Evidence:           f.Evidence,
+		VerificationStatus: "unverified",
+		EligibilityStatus:  store.statuses[21],
+		EligibilityReason:  store.reasons[21],
+	}, report.NCSCReportOptions{AffectedHost: f.AffectedHost})
+	val := report.ValidateNCSCReport(doc, report.StrictVDPRules{Version: "v2-ncsc-nl-cvd"})
+	if val.Ready || len(val.FailureCodes) == 0 {
+		t.Fatalf("manual eligibility override must not bypass ValidateNCSCReport, got %+v", val)
+	}
+}

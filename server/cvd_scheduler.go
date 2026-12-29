@@ -257,7 +257,29 @@ func EvaluateFindingQualityGate(
 	if opt.Impact != "" && nf.Impact == "" {
 		nf.Impact = strings.TrimSpace(opt.Impact)
 	}
-	if ok, reason := report.IsNCSCEligible(nf); !ok {
+	// Honor an explicit operator override promoting a finding to eligible,
+	// while still enforcing strict NCSC-NL scope and NEVER skipping
+	// BuildNCSCReport + ValidateNCSCReport below.
+	operatorPromoted := strings.EqualFold(strings.TrimSpace(f.EligibilityStatus), report.EligibilityEligible) &&
+		strings.HasPrefix(strings.TrimSpace(f.EligibilityReason), operatorOverridePrefix)
+	if operatorPromoted {
+		if cs := strings.TrimSpace(nf.CompanyScope); cs != "" && !strings.EqualFold(cs, "NCSC-NL") {
+			return QualityGateDecision{
+				FindingID:         f.ID,
+				Status:            QualityGateNotEligible,
+				Eligible:          false,
+				EligibilityReason: report.ReasonOutOfNCSCScope + ": company_scope must be NCSC-NL",
+			}
+		}
+		if len(allowedDomains) > 0 && (nf.AffectedHost == "" || !db.DomainMatchesScope(nf.AffectedHost, allowedDomains)) {
+			return QualityGateDecision{
+				FindingID:         f.ID,
+				Status:            QualityGateNotEligible,
+				Eligible:          false,
+				EligibilityReason: report.ReasonOutOfNCSCScope + ": affected host is outside the authorized NCSC-NL scope",
+			}
+		}
+	} else if ok, reason := report.IsNCSCEligible(nf); !ok {
 		return QualityGateDecision{
 			FindingID:         f.ID,
 			Status:            QualityGateNotEligible,

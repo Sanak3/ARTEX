@@ -125,7 +125,7 @@ func TestCVDSubmissionsMigrationEmbedded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(migrationsFS): %v", err)
 	}
-	var foundSubmissions, foundEligibility bool
+	var foundSubmissions, foundEligibility, foundOverride bool
 	for _, m := range ms {
 		if m.name == "cvd_submissions.sql" {
 			foundSubmissions = true
@@ -137,11 +137,17 @@ func TestCVDSubmissionsMigrationEmbedded(t *testing.T) {
 		if m.name == "cvd_eligibility_quality_gate.sql" {
 			foundEligibility = true
 		}
+		if m.name == "cvd_eligibility_override.sql" {
+			foundOverride = true
+		}
 	}
 	if !foundSubmissions {
 		t.Fatal("cvd_submissions.sql was not loaded by db/migrate.go")
 	}
 	if !foundEligibility {
 		t.Fatal("cvd_eligibility_quality_gate.sql was not loaded by db/migrate.go")
+	}
+	if !foundOverride {
+		t.Fatal("cvd_eligibility_override.sql was not loaded by db/migrate.go")
 	}
 }
