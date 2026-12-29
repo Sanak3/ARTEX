@@ -148,6 +148,8 @@ type Server struct {
 
 	cvdQualityGateMu sync.Mutex
 	cvdQualityGate   *cvdQualityGateTracker
+	cvdSubmissions   db.CVDSubmissionStore
+	cvdFindingLookup func(ctx context.Context, id int64) (*db.DBFinding, error)
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -1395,6 +1397,10 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/exploration/findings/{id}", perm.Authenticated, s.getFinding)
 	s.handle(mux, "GET /api/exploration/findings/{id}/ncsc-report", perm.Authenticated, s.handleFindingNCSCReport)
 	s.handle(mux, "GET /api/cvd/quality-gate/stats", perm.Authenticated, s.handleCVDQualityGateStats)
+	s.handle(mux, "POST /api/cvd/submissions", perm.Authenticated, s.handleCreateCVDSubmission)
+	s.handle(mux, "GET /api/cvd/submissions", perm.Authenticated, s.handleListCVDSubmissions)
+	s.handle(mux, "GET /api/cvd/submissions/export", perm.Authenticated, s.handleExportCVDSubmissions)
+	s.handle(mux, "PATCH /api/cvd/submissions/{id}", perm.Authenticated, s.handleUpdateCVDSubmission)
 	s.handle(mux, "GET /api/exploration/findings/{id}/lineage", perm.Authenticated, s.findingLineage)
 	s.handle(mux, "POST /api/exploration/findings/{id}/deepen", perm.Authenticated, s.deepenFinding)
 	s.handle(mux, "GET /api/exploration/findings/{id}/retests", perm.Authenticated, s.listFindingRetests)
