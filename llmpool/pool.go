@@ -32,7 +32,11 @@ type Member struct {
 	// WindowTokens is the profile's context window in tokens. A member whose
 	// window can't hold the request is skipped rather than made to fail on it.
 	WindowTokens int
-	Prov         llm.Provider
+	// Role optionally pins this member to a routing tier (RoleOrchestrator for
+	// Carbon orchestration/planning/findings review, RoleWorker for
+	// Neon/Hydrogen execution and initial triage). Empty means unrestricted.
+	Role string
+	Prov llm.Provider
 }
 
 // RankActive is the Rank the caller gives the chain head (the active profile, or
@@ -230,6 +234,9 @@ func statusOf(err error) int {
 // over-long request fails identically everywhere.
 func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDailyBudgetExceeded) {
 		return false
 	}
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

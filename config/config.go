@@ -26,10 +26,40 @@ type Database struct {
 	SSLMode  string `json:"sslmode"`
 }
 
+// LLMRoleProfile configures the LLM provider/model bound to one logical role.
+type LLMRoleProfile struct {
+	Name          string `json:"name,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Model         string `json:"model,omitempty"`
+	BaseURL       string `json:"base_url,omitempty"`
+	CodeExecution bool   `json:"code_execution,omitempty"`
+}
+
+// LLMRouting separates high-reasoning orchestration (gemini-planner / Carbon:
+// planner, orchestration, findings review) from execution/triage workers
+// (gemini-worker / Neon / Hydrogen), and optionally caps daily token spend for
+// unattended 24/7 operation.
+type LLMRouting struct {
+	Orchestrator     LLMRoleProfile `json:"orchestrator,omitempty"`
+	Worker           LLMRoleProfile `json:"worker,omitempty"`
+	DailyTokenBudget int64          `json:"daily_token_budget,omitempty"`
+}
+
+// Default role model IDs used when neither environment variables nor
+// config.json override them.
+const (
+	DefaultOrchestratorModel  = "carbon"
+	DefaultWorkerModel        = "neon"
+	DefaultGeminiPlannerModel = "gemini-3.8-flash"
+	DefaultGeminiWorkerModel  = "gemini-3.8-flash"
+	DefaultGeminiBaseURL      = "https://generativelanguage.googleapis.com/v1beta/openai"
+)
+
 // Config is the on-disk config file shape.
 type Config struct {
-	Database Database `json:"database"`
-	SkillDir string   `json:"skill_dir"`
+	Database   Database   `json:"database"`
+	SkillDir   string     `json:"skill_dir"`
+	LLMRouting LLMRouting `json:"llm_routing,omitempty"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -207,6 +237,89 @@ func (d Database) buildDSN() string {
 	}
 	u.RawQuery = url.Values{"sslmode": {ssl}}.Encode()
 	return u.String()
+}
+
+// LLMRoutingConfig resolves the dual-tier LLM routing configuration with
+// precedence: environment variables > config file (llm_routing) > built-in
+// defaults (Carbon for orchestrator/planner/findings review; Neon for workers
+// and initial triage).
+func LLMRoutingConfig() (LLMRouting, error) {
+	c, err := Load()
+	if err != nil {
+		return LLMRouting{}, err
+	}
+	r := c.LLMRouting
+
+	firstEnv := func(keys ...string) string {
+		for _, k := range keys {
+			if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+
+	if v := firstEnv("ARTEX_LLM_ORCHESTRATOR_PROVIDER", "ARTEX_LLM_CARBON_PROVIDER", "ARTEX_LLM_PROVIDER"); v != "" {
+		r.Orchestrator.Provider = v
+	}
+	if v := firstEnv("ARTEX_LLM_ORCHESTRATOR_MODEL", "ARTEX_GEMINI_PLANNER_MODEL", "ARTEX_LLM_CARBON_MODEL"); v != "" {
+		r.Orchestrator.Model = v
+	}
+	if v := firstEnv("ARTEX_LLM_ORCHESTRATOR_BASE_URL", "ARTEX_GEMINI_BASE_URL", "ARTEX_LLM_CARBON_BASE_URL", "ARTEX_LLM_BASE_URL"); v != "" {
+		r.Orchestrator.BaseURL = v
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Orchestrator.Provider), "gemini") {
+		if strings.TrimSpace(r.Orchestrator.Name) == "" {
+			r.Orchestrator.Name = "gemini-planner"
+		}
+		if strings.TrimSpace(r.Orchestrator.Model) == "" {
+			r.Orchestrator.Model = DefaultGeminiPlannerModel
+		}
+		if strings.TrimSpace(r.Orchestrator.BaseURL) == "" {
+			r.Orchestrator.BaseURL = DefaultGeminiBaseURL
+		}
+	}
+	if strings.TrimSpace(r.Orchestrator.Model) == "" {
+		r.Orchestrator.Model = DefaultOrchestratorModel
+	}
+
+	if v := firstEnv("ARTEX_LLM_WORKER_PROVIDER", "ARTEX_LLM_PROVIDER"); v != "" {
+		r.Worker.Provider = v
+	}
+	if v := firstEnv("ARTEX_LLM_WORKER_MODEL", "ARTEX_GEMINI_WORKER_MODEL", "ARTEX_LLM_NEON_MODEL", "ARTEX_LLM_HYDROGEN_MODEL"); v != "" {
+		r.Worker.Model = v
+	}
+	if v := firstEnv("ARTEX_LLM_WORKER_BASE_URL", "ARTEX_GEMINI_BASE_URL", "ARTEX_LLM_BASE_URL"); v != "" {
+		r.Worker.BaseURL = v
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Worker.Provider), "gemini") {
+		if strings.TrimSpace(r.Worker.Name) == "" {
+			r.Worker.Name = "gemini-worker"
+		}
+		if strings.TrimSpace(r.Worker.Model) == "" {
+			r.Worker.Model = DefaultGeminiWorkerModel
+		}
+		if strings.TrimSpace(r.Worker.BaseURL) == "" {
+			r.Worker.BaseURL = DefaultGeminiBaseURL
+		}
+	}
+	if strings.TrimSpace(r.Worker.Model) == "" {
+		r.Worker.Model = DefaultWorkerModel
+	}
+	if v := firstEnv("ARTEX_GEMINI_DAILY_TOKEN_BUDGET", "ARTEX_LLM_DAILY_TOKEN_BUDGET"); v != "" {
+		low := strings.ToLower(v)
+		if low == "0" || low == "off" || low == "unlimited" || low == "false" {
+			r.DailyTokenBudget = 0
+		} else if n, parseErr := strconv.ParseInt(v, 10, 64); parseErr == nil && n > 0 {
+			r.DailyTokenBudget = n
+		}
+	}
+	if v := firstEnv("ARTEX_GEMINI_CODE_EXECUTION"); v != "" {
+		on := strings.ToLower(v) == "1" || strings.ToLower(v) == "true" || strings.ToLower(v) == "on"
+		r.Orchestrator.CodeExecution = on
+		r.Worker.CodeExecution = on
+	}
+	return r, nil
 }
 
 // String is a redacted view of the resolved DSN (password masked) for logging.

@@ -8,25 +8,37 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// With the budget env vars unset the engine decides exactly as before (no round
-// stopped, no claim blocked, contexts untouched, every tool call let through);
-// a task budget flips the same decisions once the task cannot afford a worker.
+// With the budget env vars explicitly set to "0" the engine runs without caps;
+// unset env vars activate the protective default budget, and a task budget
+// flips the gate decisions once the task cannot afford a worker.
 func TestEngineBudgetPassthroughAndGate(t *testing.T) {
 	for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
-		t.Setenv(k, "")
+		t.Setenv(k, "0")
 	}
 	ctx, task := context.Background(), &Task{ID: "7"}
 	noSteer := func() (string, bool) { return "", false }
 	e := NewEngine(nil)
 	wctx, meter := e.budgetIntent(ctx, task.ID)
 	if e.budgetStop(ctx, task) || e.budgetBlocksClaim(task.ID) || e.budgetRoundCtx(ctx, task, false) != ctx || wctx != ctx || meter != nil {
-		t.Fatal("no budget: a decision or a context changed")
+		t.Fatal("disabled budget: a decision or a context changed")
 	}
 	if block, _, _ := (steerHooks{drain: noSteer}).PreToolUse(ctx, "Bash", nil); block {
-		t.Fatal("no budget: a tool call was refused")
+		t.Fatal("disabled budget: a tool call was refused")
+	}
+
+	// Unset env vars must activate the default safety ledger.
+	for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
+		t.Setenv(k, "")
+	}
+	e = NewEngine(nil)
+	if l := e.budgetFor(task.ID); l == nil {
+		t.Fatal("default budget: expected active ledger when env vars are unset")
 	}
 
 	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "100000")
+	t.Setenv("ARTEX_TASK_BUDGET_TURNS", "0")
+	t.Setenv("ARTEX_INTENT_BUDGET_TOKENS", "0")
+	t.Setenv("ARTEX_INTENT_BUDGET_TURNS", "0")
 	e = NewEngine(nil)
 	_, meter = e.budgetIntent(ctx, task.ID)
 	meter.Record(llm.Usage{InputTokens: 60_000}) // remaining 40k < default worker estimate 50k
@@ -47,9 +59,9 @@ func TestEngineBudgetPassthroughAndGate(t *testing.T) {
 // after resetSettledRun the task plans and claims again, with a fresh ledger.
 func TestResetSettledRunRestartsBudget(t *testing.T) {
 	t.Setenv("ARTEX_TASK_BUDGET_TOKENS", "100000")
-	t.Setenv("ARTEX_TASK_BUDGET_TURNS", "")
-	t.Setenv("ARTEX_INTENT_BUDGET_TOKENS", "")
-	t.Setenv("ARTEX_INTENT_BUDGET_TURNS", "")
+	t.Setenv("ARTEX_TASK_BUDGET_TURNS", "0")
+	t.Setenv("ARTEX_INTENT_BUDGET_TOKENS", "0")
+	t.Setenv("ARTEX_INTENT_BUDGET_TURNS", "0")
 	ctx, task := context.Background(), &Task{ID: "9"}
 	e := NewEngine(nil)
 	e.settling.Store(task.ID, true)

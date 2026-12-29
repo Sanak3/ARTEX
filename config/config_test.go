@@ -62,3 +62,99 @@ func TestMalformedConfigIsAnError(t *testing.T) {
 		t.Fatal("Load: want a parse error")
 	}
 }
+
+func TestLLMRoutingConfigDefaultsAndPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("ARTEX_CONFIG", cfgPath)
+	for _, k := range []string{
+		"ARTEX_LLM_PROVIDER", "ARTEX_LLM_BASE_URL",
+		"ARTEX_LLM_ORCHESTRATOR_PROVIDER", "ARTEX_LLM_ORCHESTRATOR_MODEL", "ARTEX_LLM_ORCHESTRATOR_BASE_URL",
+		"ARTEX_LLM_CARBON_PROVIDER", "ARTEX_LLM_CARBON_MODEL", "ARTEX_LLM_CARBON_BASE_URL",
+		"ARTEX_LLM_WORKER_PROVIDER", "ARTEX_LLM_WORKER_MODEL", "ARTEX_LLM_WORKER_BASE_URL",
+		"ARTEX_LLM_NEON_MODEL", "ARTEX_LLM_HYDROGEN_MODEL",
+	} {
+		t.Setenv(k, "")
+	}
+
+	// Defaults when config file is absent: Carbon orchestrator, Neon worker.
+	r, err := LLMRoutingConfig()
+	if err != nil {
+		t.Fatalf("default LLMRoutingConfig: %v", err)
+	}
+	if r.Orchestrator.Model != DefaultOrchestratorModel || r.Worker.Model != DefaultWorkerModel {
+		t.Fatalf("defaults = %+v, want orchestrator=%q worker=%q", r, DefaultOrchestratorModel, DefaultWorkerModel)
+	}
+
+	// Config file overrides defaults.
+	os.WriteFile(cfgPath, []byte(`{"llm_routing":{"orchestrator":{"provider":"openai","model":"carbon-v2"},"worker":{"provider":"openai","model":"hydrogen-v1"}}}`), 0o644)
+	r, err = LLMRoutingConfig()
+	if err != nil {
+		t.Fatalf("from file: %v", err)
+	}
+	if r.Orchestrator.Model != "carbon-v2" || r.Worker.Model != "hydrogen-v1" {
+		t.Fatalf("from file = %+v", r)
+	}
+
+	// Environment variables override config file.
+	t.Setenv("ARTEX_LLM_CARBON_MODEL", "carbon-pro")
+	t.Setenv("ARTEX_LLM_NEON_MODEL", "neon-fast")
+	r, err = LLMRoutingConfig()
+	if err != nil {
+		t.Fatalf("from env: %v", err)
+	}
+	if r.Orchestrator.Model != "carbon-pro" || r.Worker.Model != "neon-fast" {
+		t.Fatalf("from env = %+v", r)
+	}
+}
+
+func TestLLMRoutingConfigGeminiProfilesAndDailyBudget(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("ARTEX_CONFIG", cfgPath)
+	for _, k := range []string{
+		"ARTEX_LLM_PROVIDER", "ARTEX_LLM_BASE_URL",
+		"ARTEX_LLM_ORCHESTRATOR_PROVIDER", "ARTEX_LLM_ORCHESTRATOR_MODEL", "ARTEX_LLM_ORCHESTRATOR_BASE_URL",
+		"ARTEX_LLM_CARBON_PROVIDER", "ARTEX_LLM_CARBON_MODEL", "ARTEX_LLM_CARBON_BASE_URL",
+		"ARTEX_LLM_WORKER_PROVIDER", "ARTEX_LLM_WORKER_MODEL", "ARTEX_LLM_WORKER_BASE_URL",
+		"ARTEX_LLM_NEON_MODEL", "ARTEX_LLM_HYDROGEN_MODEL",
+		"ARTEX_GEMINI_PLANNER_MODEL", "ARTEX_GEMINI_WORKER_MODEL", "ARTEX_GEMINI_BASE_URL",
+		"ARTEX_GEMINI_DAILY_TOKEN_BUDGET", "ARTEX_LLM_DAILY_TOKEN_BUDGET",
+	} {
+		t.Setenv(k, "")
+	}
+
+	os.WriteFile(cfgPath, []byte(`{
+		"llm_routing": {
+			"orchestrator": {"name":"gemini-planner","provider":"gemini","model":"gemini-3.8-flash"},
+			"worker": {"name":"gemini-worker","provider":"gemini","model":"gemini-3.8-flash"},
+			"daily_token_budget": 2000000
+		}
+	}`), 0o644)
+
+	r, err := LLMRoutingConfig()
+	if err != nil {
+		t.Fatalf("gemini config: %v", err)
+	}
+	if r.Orchestrator.Provider != "gemini" || r.Orchestrator.Name != "gemini-planner" || r.Orchestrator.BaseURL != DefaultGeminiBaseURL {
+		t.Fatalf("orchestrator = %+v", r.Orchestrator)
+	}
+	if r.Worker.Provider != "gemini" || r.Worker.Name != "gemini-worker" || r.Worker.BaseURL != DefaultGeminiBaseURL {
+		t.Fatalf("worker = %+v", r.Worker)
+	}
+	if r.DailyTokenBudget != 2000000 {
+		t.Fatalf("daily_token_budget = %d, want 2000000", r.DailyTokenBudget)
+	}
+
+	// Env overrides for Gemini models and daily budget.
+	t.Setenv("ARTEX_GEMINI_PLANNER_MODEL", "gemini-3.8-pro")
+	t.Setenv("ARTEX_GEMINI_WORKER_MODEL", "gemini-3.8-flash-lite")
+	t.Setenv("ARTEX_GEMINI_DAILY_TOKEN_BUDGET", "750000")
+	r, err = LLMRoutingConfig()
+	if err != nil {
+		t.Fatalf("gemini env override: %v", err)
+	}
+	if r.Orchestrator.Model != "gemini-3.8-pro" || r.Worker.Model != "gemini-3.8-flash-lite" || r.DailyTokenBudget != 750000 {
+		t.Fatalf("env override = %+v", r)
+	}
+}

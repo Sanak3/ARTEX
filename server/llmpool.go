@@ -5,10 +5,28 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/llm"
 )
+
+// newDailyLLMBudget resolves the process-wide daily token cap from env vars
+// (ARTEX_GEMINI_DAILY_TOKEN_BUDGET / ARTEX_LLM_DAILY_TOKEN_BUDGET) or
+// config.json (llm_routing.daily_token_budget). Returns nil when unlimited.
+func newDailyLLMBudget() *llmpool.DailyTokenBudget {
+	limit := llmpool.DailyBudgetFromEnv()
+	if limit <= 0 {
+		if rc, err := config.LLMRoutingConfig(); err == nil && rc.DailyTokenBudget > 0 {
+			limit = rc.DailyTokenBudget
+		}
+	}
+	if limit <= 0 {
+		return nil
+	}
+	log.Printf("[llmpool] daily LLM token budget active: %d tokens/UTC-day", limit)
+	return llmpool.NewDailyTokenBudget(limit)
+}
 
 // Server-side wiring for LLM pooling (failover). Design: docs/llm-polling-design.md:
 //   - Only the global active-profile path pools (agent unbound, task not pinned);

@@ -30,6 +30,14 @@ const (
 	BudgetMarginMinTurns        = 2      // turn floor of the reserve
 	DefaultWorkerEstimateTokens = 50_000 // one worker run, until a worker of this task finished
 	DefaultWorkerEstimateTurns  = 10
+
+	// Active safety defaults (prevent expensive runaway loops when env vars
+	// are unset; set an env var explicitly to "0", "off", or "unlimited" to
+	// disable that dimension).
+	DefaultTaskBudgetTokens   int64 = 500_000
+	DefaultTaskBudgetTurns    int64 = 80
+	DefaultIntentBudgetTokens int64 = 120_000
+	DefaultIntentBudgetTurns  int64 = 20
 )
 
 // Budget caps tokens and turns; a dimension equal to Unlimited has no cap.
@@ -82,14 +90,37 @@ func addUsage(s Spend, u llm.Usage) Spend {
 }
 
 // BudgetsFromEnv reads ARTEX_TASK_BUDGET_{TOKENS,TURNS} and
-// ARTEX_INTENT_BUDGET_{TOKENS,TURNS}. Unset, 0 or invalid = Unlimited.
+// ARTEX_INTENT_BUDGET_{TOKENS,TURNS}. When an env var is unset or empty, the
+// active safety default applies so runaway loops are capped out of the box.
+// Setting an env var explicitly to "0", "-1", "off", or "unlimited" disables
+// that dimension (Unlimited).
 func BudgetsFromEnv() (task, intent Budget) {
-	env := func(k string) int64 {
-		n, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv(k)), 10, 64)
+	parseDim := func(k string, def int64) int64 {
+		raw, set := os.LookupEnv(k)
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if !set || s == "" {
+			return def
+		}
+		if s == "0" || s == "off" || s == "unlimited" || s == "false" {
+			return 0
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return def
+		}
+		if n <= 0 {
+			return 0
+		}
 		return n
 	}
-	return NewBudget(env("ARTEX_TASK_BUDGET_TOKENS"), env("ARTEX_TASK_BUDGET_TURNS")),
-		NewBudget(env("ARTEX_INTENT_BUDGET_TOKENS"), env("ARTEX_INTENT_BUDGET_TURNS"))
+	return NewBudget(
+			parseDim("ARTEX_TASK_BUDGET_TOKENS", DefaultTaskBudgetTokens),
+			parseDim("ARTEX_TASK_BUDGET_TURNS", DefaultTaskBudgetTurns),
+		),
+		NewBudget(
+			parseDim("ARTEX_INTENT_BUDGET_TOKENS", DefaultIntentBudgetTokens),
+			parseDim("ARTEX_INTENT_BUDGET_TURNS", DefaultIntentBudgetTurns),
+		)
 }
 
 // BudgetLedger meters one task, in memory (a process restart starts afresh).

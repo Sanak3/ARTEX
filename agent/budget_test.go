@@ -103,13 +103,30 @@ func TestDispatchStopsUnderOneWorkerEstimate(t *testing.T) {
 	}
 }
 
-func TestBudgetUnsetIsPassthrough(t *testing.T) {
-	for _, v := range []string{"", "0", "abc"} {
+func TestBudgetDefaultsActiveAndExplicitDisableIsPassthrough(t *testing.T) {
+	// Unset / empty env vars activate the protective safety defaults.
+	for _, v := range []string{"", "abc"} {
+		for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
+			t.Setenv(k, v)
+		}
+		task, intent := BudgetsFromEnv()
+		wantTask := NewBudget(DefaultTaskBudgetTokens, DefaultTaskBudgetTurns)
+		wantIntent := NewBudget(DefaultIntentBudgetTokens, DefaultIntentBudgetTurns)
+		if task != wantTask || intent != wantIntent {
+			t.Fatalf("env %q: got (%+v, %+v), want active defaults (%+v, %+v)", v, task, intent, wantTask, wantIntent)
+		}
+		if NewBudgetLedger(task, intent) == nil {
+			t.Fatalf("env %q: got nil ledger, want active default budget ledger", v)
+		}
+	}
+
+	// Explicit 0 / off / unlimited disables budgets (passthrough).
+	for _, v := range []string{"0", "off", "unlimited"} {
 		for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
 			t.Setenv(k, v)
 		}
 		if NewBudgetLedger(BudgetsFromEnv()) != nil {
-			t.Fatalf("env %q: got a ledger, want nil (no budget)", v)
+			t.Fatalf("env %q: got a ledger, want nil (explicitly disabled budget)", v)
 		}
 	}
 	// Without a budget on ctx the planner input and the worker turns are unchanged.

@@ -90,6 +90,12 @@ type Config struct {
 	// LLM request built from this config. Empty = don't set it, leaving the Go/Norma
 	// default UA untouched (the historical behavior). Validated by ValidateUserAgent.
 	UserAgent string
+	// GeminiCodeExecution marks whether the Gemini profile allows Google AI
+	// sandboxed code_execution for stateless offline computation/parsing.
+	// Gemini's sandbox is stateless and has NO public internet access: all real
+	// target network interactions must execute through ARTEX workers and the
+	// recording MITM proxy (:8788).
+	GeminiCodeExecution bool
 	// Retry holds the retry parameters resolved for this config (profile override →
 	// global policy → built-in default, resolved server-side). See RetryConfig for
 	// the per-layer semantics; zero values = fully inherit the built-in defaults.
@@ -139,6 +145,31 @@ const (
 // forcing our base-URL/key defaults so an empty key never falls back to
 // OpenAI's public endpoint).
 const FormatOllama llm.Format = "ollama"
+
+// FormatGemini marks a Google AI Gemini API profile. On the wire it speaks
+// Google AI's official OpenAI-compatible Chat Completions endpoint
+// (https://generativelanguage.googleapis.com/v1beta/openai) with full function
+// calling and streaming support, authenticated via GEMINI_API_KEY (or an
+// encrypted profile secret in PostgreSQL).
+const FormatGemini llm.Format = "gemini"
+
+// DefaultGeminiBaseURL is Google AI's OpenAI-compatible Gemini API base URL.
+const DefaultGeminiBaseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+// DefaultGeminiPlannerModel and DefaultGeminiWorkerModel are the default model
+// IDs for the two isolated Gemini routing tiers (gemini-planner / gemini-worker).
+const (
+	DefaultGeminiPlannerModel = "gemini-3.8-flash"
+	DefaultGeminiWorkerModel  = "gemini-3.8-flash"
+)
+
+func normalizeGeminiBaseURL(raw string) string {
+	b := strings.TrimRight(strings.TrimSuffix(strings.TrimSpace(raw), "/chat/completions"), "/")
+	if b == "" {
+		return DefaultGeminiBaseURL
+	}
+	return b
+}
 
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
@@ -199,19 +230,184 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	return &compaction.Config{ContextWindow: windowTokens}
 }
 
+// Role tiers for dual-model LLM routing:
+//   - RoleOrchestrator (Carbon): orchestration, planner, goal decomposition, and findings review.
+//   - RoleWorker (Neon / Hydrogen): execution workers and initial triage.
+const (
+	RoleOrchestrator = "orchestrator"
+	RoleWorker       = "worker"
+)
+
+// RoleForAgent maps an ARTEX agent key or logical task label onto its routing
+// tier. Orchestration, planning, and findings review exclusively use the
+// orchestrator tier (gemini-planner / Carbon); execution workers and initial
+// triage use the worker tier (gemini-worker / Neon / Hydrogen).
+func RoleForAgent(agentKey string) string {
+	k := strings.ToLower(strings.TrimSpace(agentKey))
+	switch k {
+	case "planner", "gemini-planner", "gemini_planner", "mainagent", "main", "goals", "reporter", "reviewer", "finding_review", "findings_review", "orchestrator", "auto", "pentest":
+		return RoleOrchestrator
+	case "worker", "gemini-worker", "gemini_worker", "triage", "initial_triage", "executor":
+		return RoleWorker
+	}
+	if strings.HasPrefix(k, "worker") || strings.Contains(k, "triage") || strings.Contains(k, "gemini-worker") || strings.Contains(k, "gemini_worker") {
+		return RoleWorker
+	}
+	return RoleOrchestrator
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// FromEnvForRole resolves the LLM provider Config for a specific routing tier
+// (RoleOrchestrator or RoleWorker) or agent key (e.g. "planner", "reporter",
+// "worker"). Role-specific env vars take precedence over global ARTEX_LLM_*
+// vars while keeping orchestrator (Carbon) and worker (Neon/Hydrogen) models
+// strictly isolated.
+func FromEnvForRole(roleOrAgent string) (Config, bool) {
+	role := strings.ToLower(strings.TrimSpace(roleOrAgent))
+	if role != RoleOrchestrator && role != RoleWorker {
+		role = RoleForAgent(role)
+	}
+
+	var prov, model, baseURL, apiKey string
+	if role == RoleWorker {
+		prov = firstNonEmptyEnv("ARTEX_LLM_WORKER_PROVIDER", "ARTEX_LLM_PROVIDER")
+		model = firstNonEmptyEnv("ARTEX_LLM_WORKER_MODEL", "ARTEX_GEMINI_WORKER_MODEL", "ARTEX_LLM_NEON_MODEL", "ARTEX_LLM_HYDROGEN_MODEL", "ARTEX_LLM_MODEL")
+		baseURL = firstNonEmptyEnv("ARTEX_LLM_WORKER_BASE_URL", "ARTEX_GEMINI_BASE_URL", "ARTEX_LLM_BASE_URL")
+		apiKey = firstNonEmptyEnv("ARTEX_LLM_WORKER_API_KEY", "ARTEX_LLM_NEON_API_KEY", "ARTEX_LLM_HYDROGEN_API_KEY")
+	} else {
+		prov = firstNonEmptyEnv("ARTEX_LLM_ORCHESTRATOR_PROVIDER", "ARTEX_LLM_CARBON_PROVIDER", "ARTEX_LLM_PROVIDER")
+		model = firstNonEmptyEnv("ARTEX_LLM_ORCHESTRATOR_MODEL", "ARTEX_GEMINI_PLANNER_MODEL", "ARTEX_LLM_CARBON_MODEL", "ARTEX_LLM_MODEL")
+		baseURL = firstNonEmptyEnv("ARTEX_LLM_ORCHESTRATOR_BASE_URL", "ARTEX_GEMINI_BASE_URL", "ARTEX_LLM_CARBON_BASE_URL", "ARTEX_LLM_BASE_URL")
+		apiKey = firstNonEmptyEnv("ARTEX_LLM_ORCHESTRATOR_API_KEY", "ARTEX_LLM_CARBON_API_KEY")
+	}
+
+	anthKey := os.Getenv("ANTHROPIC_API_KEY")
+	oaiKey := os.Getenv("OPENAI_API_KEY")
+	gemKey := firstNonEmptyEnv("GEMINI_API_KEY", "ARTEX_LLM_GEMINI_API_KEY")
+	prov = strings.ToLower(strings.TrimSpace(prov))
+	if prov == "" {
+		switch {
+		case apiKey != "" && baseURL != "":
+			prov = "openai"
+		case gemKey != "" && anthKey == "" && oaiKey == "":
+			prov = "gemini"
+		case anthKey != "":
+			prov = "anthropic"
+		case oaiKey != "":
+			prov = "openai"
+		case gemKey != "":
+			prov = "gemini"
+		default:
+			return Config{}, false
+		}
+	}
+
+	c := Config{
+		BaseURL:             baseURL,
+		Model:               model,
+		Proxy:               strings.TrimSpace(os.Getenv("ARTEX_LLM_PROXY")),
+		Stream:              !isFalsy(os.Getenv("ARTEX_LLM_STREAM")),
+		GeminiCodeExecution: isTruthy(os.Getenv("ARTEX_GEMINI_CODE_EXECUTION")),
+	}
+	switch prov {
+	case "gemini":
+		c.Format = FormatGemini
+		c.BaseURL = normalizeGeminiBaseURL(c.BaseURL)
+		if apiKey != "" {
+			c.APIKey = apiKey
+		} else {
+			c.APIKey = gemKey
+		}
+		if c.Model == "" {
+			if role == RoleWorker {
+				c.Model = DefaultGeminiWorkerModel
+			} else {
+				c.Model = DefaultGeminiPlannerModel
+			}
+		}
+	case "openai":
+		c.Format = llm.FormatOpenAI
+		if apiKey != "" {
+			c.APIKey = apiKey
+		} else {
+			c.APIKey = oaiKey
+		}
+		if c.Model == "" {
+			if role == RoleWorker {
+				c.Model = "neon"
+			} else {
+				c.Model = "carbon"
+			}
+		}
+	case "openai-responses":
+		c.Format = llm.FormatOpenAIResponses
+		if apiKey != "" {
+			c.APIKey = apiKey
+		} else {
+			c.APIKey = oaiKey
+		}
+		if c.Model == "" {
+			if role == RoleWorker {
+				c.Model = "neon"
+			} else {
+				c.Model = "carbon"
+			}
+		}
+	case "ollama":
+		c.Format = FormatOllama
+		c.BaseURL = normalizeOllamaBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = "llama3.2"
+		}
+	default:
+		c.Format = llm.FormatAnthropic
+		if apiKey != "" {
+			c.APIKey = apiKey
+		} else {
+			c.APIKey = anthKey
+		}
+		if c.Model == "" {
+			if role == RoleWorker {
+				c.Model = "neon"
+			} else {
+				c.Model = "carbon"
+			}
+		}
+	}
+	if role == RoleOrchestrator {
+		c.ThinkingType = "enabled"
+		c.ReasoningEffort = "high"
+	} else {
+		c.ThinkingType = "disabled"
+	}
+	if c.APIKey == "" && c.NeedsAPIKey() {
+		return Config{}, false
+	}
+	return c, true
+}
+
 // FromEnv resolves the LLM provider config:
 //
-//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama (default: inferred from keys)
+//	ARTEX_LLM_PROVIDER = gemini|anthropic|openai|openai-responses|ollama (default: inferred from keys)
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
-//	ARTEX_LLM_BASE_URL = endpoint        (optional; ollama defaults to localhost:11434/v1)
+//	ARTEX_LLM_BASE_URL = endpoint        (optional; gemini defaults to Google AI OpenAI-compat, ollama to localhost:11434/v1)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
-//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama)
+//	GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY = credentials (unused for ollama)
 func FromEnv() (Config, bool) {
 	// Case- and space-insensitive: "Ollama" used to miss every case below and
 	// fall through to anthropic, sending ANTHROPIC_API_KEY to the Ollama base URL.
 	prov := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_LLM_PROVIDER")))
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
+	gemKey := firstNonEmptyEnv("GEMINI_API_KEY", "ARTEX_LLM_GEMINI_API_KEY")
 
 	if prov == "" {
 		switch {
@@ -219,20 +415,33 @@ func FromEnv() (Config, bool) {
 			prov = "anthropic"
 		case oaiKey != "":
 			prov = "openai"
+		case gemKey != "":
+			prov = "gemini"
 		default:
 			return Config{}, false
 		}
 	}
 
 	c := Config{
-		BaseURL: os.Getenv("ARTEX_LLM_BASE_URL"),
+		BaseURL: firstNonEmptyEnv("ARTEX_LLM_BASE_URL", "ARTEX_GEMINI_BASE_URL"),
 		Model:   os.Getenv("ARTEX_LLM_MODEL"),
 		Proxy:   strings.TrimSpace(os.Getenv("ARTEX_LLM_PROXY")),
 		// Streaming by default; ARTEX_LLM_STREAM=false/0/off explicitly switches to
 		// non-streaming.
-		Stream: !isFalsy(os.Getenv("ARTEX_LLM_STREAM")),
+		Stream:              !isFalsy(os.Getenv("ARTEX_LLM_STREAM")),
+		GeminiCodeExecution: isTruthy(os.Getenv("ARTEX_GEMINI_CODE_EXECUTION")),
 	}
 	switch prov {
+	case "gemini":
+		c.Format = FormatGemini
+		c.APIKey = gemKey
+		c.BaseURL = normalizeGeminiBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = firstNonEmptyEnv("ARTEX_GEMINI_PLANNER_MODEL", "ARTEX_GEMINI_WORKER_MODEL")
+		}
+		if c.Model == "" {
+			c.Model = DefaultGeminiPlannerModel
+		}
 	case "openai":
 		c.Format = llm.FormatOpenAI
 		c.APIKey = oaiKey
@@ -281,7 +490,13 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		Proxy:   strings.TrimSpace(proxy),
 		Stream:  true, // streaming by default; the caller overrides per profile
 	}
-	switch strings.TrimSpace(provider) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "gemini":
+		c.Format = FormatGemini
+		c.BaseURL = normalizeGeminiBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = DefaultGeminiPlannerModel
+		}
 	case "openai":
 		c.Format = llm.FormatOpenAI
 		// provider appends "/chat/completions"; tolerate a full endpoint URL.
@@ -327,10 +542,20 @@ func isFalsy(s string) bool {
 	return false
 }
 
+func isTruthy(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
 // Provider returns the short provider name
-// ("anthropic"/"openai"/"openai-responses"/"ollama").
+// ("gemini"/"anthropic"/"openai"/"openai-responses"/"ollama").
 func (c Config) Provider() string {
 	switch c.Format {
+	case FormatGemini:
+		return "gemini"
 	case llm.FormatOpenAI:
 		return "openai"
 	case llm.FormatOpenAIResponses:
@@ -365,6 +590,9 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(apiKey) == "" {
 			apiKey = ollamaPlaceholderKey
 		}
+	} else if wireFormat == FormatGemini {
+		wireFormat = llm.FormatOpenAI
+		baseURL = normalizeGeminiBaseURL(baseURL)
 	}
 	lc := llm.Config{
 		Format:     wireFormat,
