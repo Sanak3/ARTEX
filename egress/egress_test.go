@@ -247,9 +247,17 @@ func TestUserAgentAndEnv(t *testing.T) {
 	s := newServer(t, 0, func(_ int64, _ http.ResponseWriter, r *http.Request) { got.Store(r.UserAgent()) })
 	p := open
 	do(t, New(p), context.Background(), "GET", s.URL)
-	if ua := got.Load().(string); !strings.HasPrefix(ua, "Go-http-client/") {
-		t.Fatalf("unset: User-Agent = %q, want the Go default", ua)
+	if ua := got.Load().(string); ua != DefaultVDPUserAgent {
+		t.Fatalf("unset: User-Agent = %q, want identifiable DefaultVDPUserAgent (%q) without generic fallback", ua, DefaultVDPUserAgent)
 	}
+	// Generic client User-Agents must be rejected and replaced with DefaultVDPUserAgent.
+	for _, generic := range []string{"Go-http-client/1.1", "curl/8.5.0", "Wget/1.21", "python-requests/2.31.0", "Mozilla/5.0"} {
+		t.Setenv("ARTEX_TARGET_USER_AGENT", generic)
+		if gp, ok := ProfileByName("quiet"); !ok || gp.UserAgent != DefaultVDPUserAgent {
+			t.Fatalf("generic UA %q: got %q, want %q", generic, gp.UserAgent, DefaultVDPUserAgent)
+		}
+	}
+	t.Setenv("ARTEX_TARGET_USER_AGENT", "")
 	p.UserAgent = "engagement-ua"
 	do(t, New(p), context.Background(), "GET", s.URL)
 	if ua := got.Load().(string); ua != "engagement-ua" {

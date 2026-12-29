@@ -426,3 +426,33 @@ func TestCompanyScopeAttribution(t *testing.T) {
 	}
 	mustNil(ipOutID, "out-of-CIDR ip")
 }
+
+func TestDomainMatchesScope(t *testing.T) {
+	allowed := []string{"rijksoverheid.nl", "*.digid.nl", "NCSC.NL."}
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"rijksoverheid.nl", true},
+		{"www.rijksoverheid.nl", true},
+		{"a.b.rijksoverheid.nl", true},
+		{"portal.digid.nl", true},
+		{"digid.nl", true},
+		{"ncsc.nl", true},
+		{"https://api.ncsc.nl/v1", true},
+		{"evil-rijksoverheid.nl", false},
+		{"rijksoverheid.nl.evil.com", false},
+		{"example.com", false},
+		{"nl", false},
+		{"145.131.2.10", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := DomainMatchesScope(tc.host, allowed); got != tc.want {
+			t.Errorf("DomainMatchesScope(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+	if DomainMatchesScope("rijksoverheid.nl", []string{"nl"}) {
+		t.Fatal("bare TLD in allowlist must never match")
+	}
+}

@@ -214,6 +214,11 @@ type Interceptor struct {
 	// derivedExempt lists the endpoints of the platform's own services (nil =
 	// none). Injected by the server layer. See SetDerivedExemptions.
 	derivedExempt func() []string
+	// scopeAllowlist, when non-nil, enforces a strict company_scope domain
+	// allowlist in the target gate: targets matching the list (and resolving to
+	// public IPs) are authorized, while any host or redirect outside the list is
+	// blocked immediately with TargetOutOfScope.
+	scopeAllowlist func() ([]string, error)
 	// targets is what the target gate reads and writes; resolve resolves the
 	// names it checks. firstUse holds the exemptions and pin versions whose first
 	// use this process has logged.

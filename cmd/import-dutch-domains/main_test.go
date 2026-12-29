@@ -77,3 +77,29 @@ func TestRunGeneratesIdempotentSQLFile(t *testing.T) {
 		}
 	}
 }
+
+func TestImportDutchDomainsHandles200SecurityTxtVerifiedDomains(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("\uFEFF# NCSC-NL security.txt verified domains\n")
+	for i := 1; i <= 200; i++ {
+		b.WriteString("https://www.min-" + string(rune('a'+(i%26))) + "-" + strings.Repeat("0", 0) + strings.TrimSpace(func(n int) string {
+			// deterministic decimal digits without extra imports
+			d := []byte{}
+			for x := n; x > 0; x /= 10 {
+				d = append([]byte{byte('0' + x%10)}, d...)
+			}
+			return string(d)
+		}(i)) + ".nl/.well-known/security.txt\n")
+	}
+	inv, err := parseDomainStreams(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatalf("parseDomainStreams(200): %v", err)
+	}
+	if len(inv.ApexDomains) != 200 || len(inv.Subdomains) != 200 || inv.Skipped != 0 {
+		t.Fatalf("200-domain parse: apex=%d sub=%d skipped=%d, want 200/200/0", len(inv.ApexDomains), len(inv.Subdomains), inv.Skipped)
+	}
+	sqlText := renderSeedSQL(defaultCompanyName, defaultScopeReason, inv)
+	if got := strings.Count(sqlText, "INSERT INTO company_scope"); got != 200 {
+		t.Fatalf("company_scope inserts = %d, want 200", got)
+	}
+}

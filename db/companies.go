@@ -318,6 +318,37 @@ ORDER BY id`, companyID)
 	return out, rows.Err()
 }
 
+// ListCompanyScopeDomains returns all normalized domain entries stored in
+// company_scope for the organization identified by companyName (case- and
+// whitespace-insensitive via companies.nkey).
+func (s *CompanyStore) ListCompanyScopeDomains(companyName string) ([]string, error) {
+	nkey := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(companyName))), " ")
+	if nkey == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+SELECT cs.domain
+FROM company_scope cs
+JOIN companies c ON c.id = cs.company_id
+WHERE c.nkey = $1
+  AND cs.kind = 'domain'
+  AND cs.domain IS NOT NULL
+ORDER BY cs.domain`, nkey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
 // AddScope parses and inserts scope lines for a company, then reattributes assets.
 // Returns counts of added, skipped, and invalid lines.
 func (s *CompanyStore) AddScope(companyID int64, lines []string, reason string) (added, skipped, invalid int, errors []string) {

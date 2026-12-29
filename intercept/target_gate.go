@@ -21,7 +21,45 @@ const (
 	TargetRuleBlocked = "TARGET_RULE_BLOCKED"
 	// TargetTooMany: the call names more unpinned targets than one call may request.
 	TargetTooMany = "TARGET_TOO_MANY"
+	// TargetOutOfScope: a target (or redirect hop) falls outside the strict
+	// company_scope domain allowlist, or resolves to a disallowed private/local IP.
+	TargetOutOfScope = "TARGET_OUT_OF_SCOPE"
 )
+
+// SetScopeAllowlist installs a strict company_scope domain allowlist loader on
+// the interceptor. When non-nil, targets matching the allowlist (and resolving
+// to public IPs) are authorized directly while any host, IP, CIDR, or redirect
+// hop outside the allowlist is blocked immediately with TargetOutOfScope.
+func (i *Interceptor) SetScopeAllowlist(fn func() ([]string, error)) {
+	i.mu.Lock()
+	i.scopeAllowlist = fn
+	i.mu.Unlock()
+}
+
+// HasScopeAllowlist reports whether a strict company_scope allowlist is active.
+func (i *Interceptor) HasScopeAllowlist() bool {
+	if i == nil {
+		return false
+	}
+	i.mu.RLock()
+	on := i.scopeAllowlist != nil
+	i.mu.RUnlock()
+	return on
+}
+
+func (i *Interceptor) loadScopeAllowlist() ([]string, bool, error) {
+	i.mu.RLock()
+	fn := i.scopeAllowlist
+	i.mu.RUnlock()
+	if fn == nil {
+		return nil, false, nil
+	}
+	domains, err := fn()
+	if err != nil {
+		return nil, true, err
+	}
+	return domains, true, nil
+}
 
 // maxUnpinnedTargets is how many distinct targets without a covering pin one
 // call may request approval for. Each approval is one click on one host.
@@ -121,10 +159,11 @@ type targetCheck struct {
 
 // What let a target pass, recorded in checkedTarget.cover.
 const (
-	coverDerived  = "derived"   // an exemption derived from the configuration
-	coverStored   = "stored"    // a stored exemption that holds
-	coverPin      = "pin"       // a pin that holds every resolved address
-	coverNameOnly = "name_only" // a pin that is name-only for this call
+	coverDerived  = "derived"       // an exemption derived from the configuration
+	coverStored   = "stored"        // a stored exemption that holds
+	coverScope    = "company_scope" // an authorized domain in the strict company_scope allowlist
+	coverPin      = "pin"           // a pin that holds every resolved address
+	coverNameOnly = "name_only"     // a pin that is name-only for this call
 )
 
 // checkedTarget is one target of the call and what the gate learned about it.
@@ -162,6 +201,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	if err != nil {
 		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the exemption list could not be read: "+err.Error())
 	}
+	scopeDomains, strictScope, err := i.loadScopeAllowlist()
+	if err != nil {
+		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the company scope allowlist could not be read: "+err.Error())
+	}
 
 	// Block rules come first, and an exempt or pinned host that matches one is
 	// blocked. They are matched on what the call declares before anything is
@@ -192,6 +235,11 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		}
 		if rule, hit := blockRule(rules, ct); hit {
 			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason()))
+		}
+		if strictScope && !ex.derived[db.TargetKey(ct.Host, ct.Port)] {
+			if ct.Kind != TargetDomain || !db.DomainMatchesScope(ct.Host, scopeDomains) {
+				return c.block(TargetOutOfScope, "out_of_scope", ct, fmt.Sprintf("%s is outside the authorized company scope allowlist", t))
+			}
 		}
 	}
 	// Only then are the names resolved, and the rules matched on the addresses.
@@ -234,6 +282,14 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		}
 		if ct.err != nil {
 			return c.block(TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
+		}
+		if strictScope && ct.Kind == TargetDomain && db.DomainMatchesScope(ct.Host, scopeDomains) {
+			if !exemptionHolds(ct) {
+				return c.block(TargetOutOfScope, "out_of_scope_private_ip", ct, fmt.Sprintf("%s resolved to a non-public or disallowed address (%s)", ct.Target, strings.Join(ct.ips, ", ")))
+			}
+			ct.cover = coverScope
+			uses = append(uses, func() { c.scopeUsed(ct) })
+			continue
 		}
 		pins, err := i.targets.ActivePins(c.ref, ct.Host, ct.Port)
 		if err != nil {
@@ -345,6 +401,17 @@ func (c *targetCheck) exemptUsed(ct *checkedTarget, digest string) {
 	}
 	c.log("allowed", fmt.Sprintf("Target %s is exempt from target approval for %s.", ct.Target, c.scope.scopeName()),
 		digest, ct.audit("exempt"))
+}
+
+// scopeUsed logs the first call of this process authorized by the strict
+// company_scope allowlist, per scope, host, and port.
+func (c *targetCheck) scopeUsed(ct *checkedTarget) {
+	key := "scope|" + c.scope.scopeName() + "|" + db.TargetKey(ct.Host, ct.Port)
+	if _, seen := c.i.firstUse.LoadOrStore(key, true); seen {
+		return
+	}
+	c.log("allowed", fmt.Sprintf("Target %s is authorized by company scope for %s.", ct.Target, c.scope.scopeName()),
+		"", ct.audit("scope_match"))
 }
 
 // pinUsed logs the first call of this process that a pin version covers.

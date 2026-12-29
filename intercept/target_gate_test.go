@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -1038,5 +1040,176 @@ func TestSystemResolverAndLimits(t *testing.T) {
 	}
 	if !slices.Contains(res.ips, "127.0.0.1") && !slices.Contains(res.ips, "::1") {
 		t.Fatalf("localhost = %v, want a loopback address", res.ips)
+	}
+}
+
+// Integration test for NCSC-NL strict company_scope enforcement in target_gate:
+//  (a) Domains & subdomains present in the NCSC-NL company_scope list (and
+//      redirects staying within the NCSC-NL list) are authorized immediately;
+//  (b) Any domain outside the list — including lookalikes, bare IPs, private-IP
+//      rebinding, and HTTP redirects to third-party hosts — is blocked
+//      immediately with TARGET_OUT_OF_SCOPE (0 lookups, 0 third-party hits).
+func TestNCSCNLScopeTargetGateIntegration(t *testing.T) {
+	ncscDomains := []string{
+		"belastingdienst.nl",
+		"cbs.nl",
+		"defensie.nl",
+		"digid.nl",
+		"duo.nl",
+		"knmi.nl",
+		"logius.nl",
+		"mijnoverheid.nl",
+		"ncsc.nl",
+		"overheid.nl",
+		"politie.nl",
+		"rechtspraak.nl",
+		"rijksoverheid.nl",
+		"rivm.nl",
+		"rvo.nl",
+		"svb.nl",
+		"uwv.nl",
+	}
+
+	g := newGate(t)
+	g.ic.SetScopeAllowlist(func() ([]string, error) { return ncscDomains, nil })
+	g.ic.SetDerivedExemptions(func() []string { return []string{"https://llm.gateway.internal/v1"} })
+
+	// Populate public IP resolutions for in-scope NCSC-NL hosts.
+	g.res.set("rijksoverheid.nl", "145.131.2.10")
+	g.res.set("www.rijksoverheid.nl", "145.131.2.11")
+	g.res.set("portal.digid.nl", "145.131.3.20")
+	g.res.set("api.belastingdienst.nl", "145.131.4.30")
+	g.res.set("portal.overheid.nl", "145.131.5.40")
+	g.res.set("ncsc.nl", "145.131.6.50")
+
+	// (a) Authorized NCSC-NL apex domains, subdomains, and in-scope redirects pass.
+	for _, u := range []string{
+		"https://rijksoverheid.nl/.well-known/security.txt",
+		"https://www.rijksoverheid.nl/onderwerpen",
+		"https://portal.digid.nl/login",
+		"https://api.belastingdienst.nl/v1/status",
+		"https://ncsc.nl/",
+	} {
+		g.passes("in-scope "+u, g.fetch(u))
+	}
+	g.passes("in-scope Bash httpx", g.check("Bash", `{"command":"httpx -u https://www.rijksoverheid.nl/"}`))
+	g.passes("derived LLM gateway", g.fetch("https://llm.gateway.internal/v1/chat/completions"))
+
+	// In-scope redirect (rijksoverheid.nl -> portal.overheid.nl) is authorized.
+	if err := hop(g.ctx(), "https://portal.overheid.nl/landing", "https://www.rijksoverheid.nl/go"); err != nil {
+		t.Fatalf("in-scope redirect blocked unexpectedly: %v", err)
+	}
+
+	// (b) Out-of-scope domains, suffix lookalikes, and bare IPs are blocked immediately
+	// with TARGET_OUT_OF_SCOPE and perform zero DNS lookups.
+	outOfScope := []struct {
+		name string
+		host string
+		url  string
+	}{
+		{"unrelated third-party", "example.com", "https://example.com/"},
+		{"prefix lookalike", "evil-rijksoverheid.nl", "https://evil-rijksoverheid.nl/"},
+		{"suffix lookalike", "rijksoverheid.nl.attacker.com", "https://rijksoverheid.nl.attacker.com/"},
+		{"external analytics", "analytics.thirdparty.net", "https://analytics.thirdparty.net/collect"},
+		{"bare IP literal", "198.51.100.42", "http://198.51.100.42/admin"},
+	}
+	for _, tc := range outOfScope {
+		res := g.blocked(tc.name, TargetOutOfScope, g.fetch(tc.url))
+		if !strings.Contains(res.Reason, "outside the authorized company scope allowlist") {
+			t.Errorf("%s: unexpected reason = %q", tc.name, res.Reason)
+		}
+		if n := g.res.lookups(tc.host); n != 0 {
+			t.Errorf("%s: out-of-scope host resolved %d times, want 0", tc.name, n)
+		}
+	}
+
+	// Redirect from an authorized NCSC-NL domain to a third-party domain is blocked
+	// immediately by RedirectCheck without resolving or contacting the third party.
+	if err := hop(g.ctx(), "https://thirdparty.example.com/oauth", "https://www.rijksoverheid.nl/login"); err == nil ||
+		!strings.Contains(err.Error(), TargetOutOfScope) {
+		t.Fatalf("third-party redirect: err = %v, want %s", err, TargetOutOfScope)
+	}
+	if n := g.res.lookups("thirdparty.example.com"); n != 0 {
+		t.Fatalf("third-party redirect target resolved %d times, want 0", n)
+	}
+
+	// Real HTTP redirect test via httptest.Server + http.Client: an origin server
+	// redirecting to a third-party host is stopped by RedirectCheck and the third
+	// party receives 0 HTTP hits.
+	thirdParty, thirdPartyHits, _ := hopServer(t, "")
+	origin, originHits, _ := hopServer(t, thirdParty.URL+"/leaked")
+	resp, err := gatedFetch(g.ctx(), origin.URL+"/start")
+	if err == nil || !strings.Contains(err.Error(), TargetOutOfScope) {
+		t.Fatalf("live HTTP redirect to third party: resp=%v err=%v, want %s", resp, err, TargetOutOfScope)
+	}
+	if originHits.Load() != 1 || thirdPartyHits.Load() != 0 {
+		t.Fatalf("redirect hits: origin=%d thirdParty=%d, want 1/0", originHits.Load(), thirdPartyHits.Load())
+	}
+
+	// SSRF / DNS-rebinding safeguard: even an in-scope NCSC-NL domain resolving to a
+	// loopback or cloud metadata address must be blocked immediately.
+	g.res.set("internal.rijksoverheid.nl", "169.254.169.254")
+	g.blocked("in-scope domain resolving to metadata IP", TargetOutOfScope, g.fetch("https://internal.rijksoverheid.nl/latest/meta-data/"))
+
+	// Explicit asset block rule still overrides even an allowlisted NCSC-NL domain.
+	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "exact_domain", Pattern: "defensie.nl"}}
+	g.blocked("explicit block rule overrides allowlist", TargetRuleBlocked, g.fetch("https://defensie.nl/"))
+	_ = http.StatusOK
+}
+
+// TestStrictNCSCScopeDialAndDNSRebinding verifies that PinnedDialer enforces
+// the strict NCSC-NL company_scope allowlist at dial time:
+//   - authorized in-scope domain resolving to a public IP connects to that IP;
+//   - out-of-scope domain is blocked at dial with TARGET_OUT_OF_SCOPE (0 dials);
+//   - bare IP literal is blocked at dial with TARGET_OUT_OF_SCOPE (0 dials);
+//   - DNS rebinding of an in-scope hostname to a private/loopback IP is blocked
+//     at dial with TARGET_OUT_OF_SCOPE (0 dials).
+func TestStrictNCSCScopeDialAndDNSRebinding(t *testing.T) {
+	g := newGate(t)
+	g.ic.SetScopeAllowlist(func() ([]string, error) {
+		return []string{"rijksoverheid.nl", "ncsc.nl"}, nil
+	})
+	if !g.ic.HasScopeAllowlist() {
+		t.Fatal("HasScopeAllowlist() = false, want true")
+	}
+
+	var dialed []string
+	g.ic.dial = func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		a, b := net.Pipe()
+		_ = b.Close()
+		return a, nil
+	}
+
+	dialer := PinnedDialer("WebFetch", true)
+
+	// 1. Authorized NCSC-NL domain resolving to a public IP -> dials that exact IP.
+	g.res.set("www.rijksoverheid.nl", "145.131.2.11")
+	conn, err := dialer(g.ctx(), "tcp", "www.rijksoverheid.nl:443")
+	if err != nil {
+		t.Fatalf("authorized dial failed: %v", err)
+	}
+	_ = conn.Close()
+	if len(dialed) != 1 || dialed[0] != "145.131.2.11:443" {
+		t.Fatalf("dialed = %v, want [145.131.2.11:443]", dialed)
+	}
+
+	// 2. Out-of-scope domain -> blocked at dial, zero connections opened.
+	if _, err := dialer(g.ctx(), "tcp", "evil.example.com:443"); err == nil || !strings.Contains(err.Error(), TargetOutOfScope) {
+		t.Fatalf("out-of-scope dial: err = %v, want %s", err, TargetOutOfScope)
+	}
+
+	// 3. Bare IP literal -> blocked at dial, zero connections opened.
+	if _, err := dialer(g.ctx(), "tcp", "145.131.2.11:443"); err == nil || !strings.Contains(err.Error(), TargetOutOfScope) {
+		t.Fatalf("bare IP dial: err = %v, want %s", err, TargetOutOfScope)
+	}
+
+	// 4. DNS rebinding: www.rijksoverheid.nl flips to 127.0.0.1 between hook and dial -> blocked!
+	g.res.set("www.rijksoverheid.nl", "127.0.0.1")
+	if _, err := dialer(g.ctx(), "tcp", "www.rijksoverheid.nl:443"); err == nil || !strings.Contains(err.Error(), TargetOutOfScope) {
+		t.Fatalf("DNS rebinding to loopback: err = %v, want %s", err, TargetOutOfScope)
+	}
+	if len(dialed) != 1 {
+		t.Fatalf("blocked dials must not open sockets; dialed = %v", dialed)
 	}
 }

@@ -172,7 +172,7 @@ func parseDomainStreams(readers ...io.Reader) (parsedDomainInventory, error) {
 func stripInlineComment(line string) string {
 	// Stop only at comment delimiters preceded by whitespace or at column 0 so URL
 	// fragments still pass through url.Parse before fragment stripping.
-	trimmed := strings.TrimSpace(line)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(line, "\uFEFF"))
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		return ""
 	}

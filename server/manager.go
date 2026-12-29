@@ -417,6 +417,15 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.GlobalProxy() != "" })
 	// The platform's own endpoints need no target approval.
 	m.interceptor.SetDerivedExemptions(m.targetGateEndpoints)
+	// When ARTEX_STRICT_SCOPE_COMPANY is configured (e.g. "NCSC-NL"), enforce
+	// company_scope as a strict target-gate allowlist so out-of-scope hosts and
+	// third-party redirects are blocked immediately.
+	if strictCo := strings.TrimSpace(os.Getenv("ARTEX_STRICT_SCOPE_COMPANY")); strictCo != "" {
+		m.interceptor.SetScopeAllowlist(func() ([]string, error) {
+			return pg.Companies().ListCompanyScopeDomains(strictCo)
+		})
+		log.Printf("[target-gate] strict company_scope allowlist enabled for %q", strictCo)
+	}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -893,16 +902,25 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		Store: store, Guard: guard.NewWithInterceptor(ic), TargetGuard: guard.NewTargetOnly(ic), notify: make(chan struct{}, 1),
 		interceptor: ic,
 	}
-	t.targetGate.Store(pt.TargetGate)
+	t.targetGate.Store(pt.TargetGate || (ic != nil && ic.HasScopeAllowlist()))
 	return t
 }
 
 // targetScope is the approval scope of this task's tool calls for the target
 // gate. wait bounds how long a gated call may wait for a human decision.
 // Enabled reads the task's opt-in flag on every call, so a switch through the
-// API takes effect on the next tool call.
+// API takes effect on the next tool call. When a strict company_scope allowlist
+// is configured (ARTEX_STRICT_SCOPE_COMPANY), the target gate stays enforced
+// unconditionally so no task can bypass scope, DNS, dial, or redirect checks.
 func (t *Task) targetScope(wait time.Duration) intercept.TargetScope {
-	return intercept.TargetScope{TaskID: t.ID, Enabled: t.targetGate.Load, WaitBound: wait, Interceptor: t.interceptor}
+	return intercept.TargetScope{
+		TaskID: t.ID,
+		Enabled: func() bool {
+			return t.targetGate.Load() || (t.interceptor != nil && t.interceptor.HasScopeAllowlist())
+		},
+		WaitBound:   wait,
+		Interceptor: t.interceptor,
+	}
 }
 
 // searchBackendEndpoints are the endpoints of the search backends. The

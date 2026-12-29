@@ -40,6 +40,7 @@ func TestRenderNoiseProfileTable(t *testing.T) {
 			fmt.Sprintf("- ffuf: -rate %d -t %d", c.rps, c.conc),
 			fmt.Sprintf("- dalfox scan: --rate-limit %d --workers %d", c.rps, c.conc),
 			fmt.Sprintf("- sqlmap: --delay=%s --threads=1", c.sql),
+			fmt.Sprintf("User-Agent: %s", egress.DefaultVDPUserAgent),
 			fmt.Sprintf("at least %d ms between requests", c.delay),
 			"ARTEX paces its own WebFetch, http custom tool and enrich traffic with this profile. With traffic capture on, Bash commands that use the capture proxy (curl, wget, python-requests) are paced too, by rate and jitter; raw scanners such as nmap and commands that bypass the proxy are not. These flags remain the brake: do not rely on the proxy.",
 		} {
@@ -47,6 +48,20 @@ func TestRenderNoiseProfileTable(t *testing.T) {
 				t.Errorf("%s: missing %q in:\n%s", c.name, want, got)
 			}
 		}
+	}
+}
+
+func TestRenderNoiseProfileEnforcesExplicitIdentifiableUserAgent(t *testing.T) {
+	p := egress.Profiles["quiet"]
+	p.UserAgent = "Go-http-client/1.1"
+	got := renderNoiseProfile(p)
+	if !strings.Contains(got, `User-Agent: `+egress.DefaultVDPUserAgent) {
+		t.Fatalf("generic UA not replaced with DefaultVDPUserAgent:\n%s", got)
+	}
+	p.UserAgent = "ARTEX-NCSC-NL-CVD/2.0 (security@example.nl)"
+	got = renderNoiseProfile(p)
+	if !strings.Contains(got, `User-Agent: ARTEX-NCSC-NL-CVD/2.0 (security@example.nl)`) {
+		t.Fatalf("custom identifiable UA missing from noise profile block:\n%s", got)
 	}
 }
 
@@ -85,6 +100,26 @@ func TestPromptBuildersNoiseBlock(t *testing.T) {
 			if !strings.Contains(got, noiseProfileHeader+profile) || strings.Contains(got, noiseProfileHeader+"aggressive") {
 				t.Errorf("%s after SetProfile(%s) is missing its block or shows the env profile", name, profile)
 			}
+		}
+	}
+}
+
+func TestStrictCVDPolicyBlock(t *testing.T) {
+	if got := renderCVDPolicyBlock("NCSC-NL", false); got != "" {
+		t.Fatalf("non-strict CVD block should be empty, got %q", got)
+	}
+	got := renderCVDPolicyBlock("NCSC-NL", true)
+	for _, want := range []string{
+		"NCSC-NL",
+		"Rijksoverheid",
+		"NO brute-force",
+		"NO Denial-of-Service",
+		"NO spray-and-pray",
+		"stateless and has no public internet access",
+		"Never auto-submit to NCSC",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("strict CVD policy block missing %q:\n%s", want, got)
 		}
 	}
 }

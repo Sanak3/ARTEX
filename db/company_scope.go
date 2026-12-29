@@ -272,3 +272,36 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 	r.Kind, r.Domain = "domain", d
 	return r, nil
 }
+
+// DomainMatchesScope reports whether host (a hostname or URL) belongs to any
+// domain rule in allowedDomains (normalized apex or wildcard *.apex entries).
+// Exact apex matches (e.g. "rijksoverheid.nl") and strict subdomains
+// (e.g. "www.rijksoverheid.nl") return true; partial suffix lookalikes
+// ("evil-rijksoverheid.nl", "rijksoverheid.nl.attacker.com"), bare TLDs, and
+// IP literals always return false.
+func DomainMatchesScope(host string, allowedDomains []string) bool {
+	if len(allowedDomains) == 0 {
+		return false
+	}
+	normHost, err := scopeHostname(host)
+	if err != nil || net.ParseIP(normHost) != nil {
+		return false
+	}
+	for _, rawAllowed := range allowedDomains {
+		a := strings.TrimSpace(rawAllowed)
+		for strings.HasPrefix(a, "*.") {
+			a = strings.TrimPrefix(a, "*.")
+		}
+		normAllowed, err := scopeHostname(a)
+		if err != nil || net.ParseIP(normAllowed) != nil {
+			continue
+		}
+		if suf, icann := publicsuffix.PublicSuffix(normAllowed); icann && suf == normAllowed {
+			continue
+		}
+		if normHost == normAllowed || strings.HasSuffix(normHost, "."+normAllowed) {
+			return true
+		}
+	}
+	return false
+}

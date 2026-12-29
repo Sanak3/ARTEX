@@ -58,43 +58,98 @@ const DefaultVDPUserAgent = "ARTEX-CVD-Research/1.0"
 const MaxJitter = 250 * time.Millisecond
 
 // Profiles are the configured rate-limiting profiles. "quiet" is the default
-// fallback when no profile is explicitly configured.
+// fallback when no profile is explicitly configured. Every active profile
+// carries an explicit identifiable User-Agent (never a generic client fallback).
 var Profiles = map[string]Profile{
-	"quiet":      {Name: "quiet", RPS: 2, Burst: 4, MaxPerHost: 1, MaxGlobal: 8, Jitter: 0.5, CacheTTL: time.Minute, MaxRetries: 3, BaseDelay: 2 * time.Second, MaxDelay: time.Minute},
-	"balanced":   {Name: "balanced", RPS: 5, Burst: 10, MaxPerHost: 2, MaxGlobal: 16, Jitter: 0.2, CacheTTL: 30 * time.Second, MaxRetries: 3, BaseDelay: time.Second, MaxDelay: 30 * time.Second},
-	"aggressive": {Name: "aggressive", RPS: 20, Burst: 40, MaxPerHost: 4, MaxGlobal: 32, Jitter: 0.1, CacheTTL: 10 * time.Second, MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 10 * time.Second},
+	"quiet":      {Name: "quiet", RPS: 2, Burst: 4, MaxPerHost: 1, MaxGlobal: 8, Jitter: 0.5, CacheTTL: time.Minute, MaxRetries: 3, BaseDelay: 2 * time.Second, MaxDelay: time.Minute, UserAgent: DefaultVDPUserAgent},
+	"balanced":   {Name: "balanced", RPS: 5, Burst: 10, MaxPerHost: 2, MaxGlobal: 16, Jitter: 0.2, CacheTTL: 30 * time.Second, MaxRetries: 3, BaseDelay: time.Second, MaxDelay: 30 * time.Second, UserAgent: DefaultVDPUserAgent},
+	"aggressive": {Name: "aggressive", RPS: 20, Burst: 40, MaxPerHost: 4, MaxGlobal: 32, Jitter: 0.1, CacheTTL: 10 * time.Second, MaxRetries: 2, BaseDelay: 500 * time.Millisecond, MaxDelay: 10 * time.Second, UserAgent: DefaultVDPUserAgent},
+}
+
+// isGenericUserAgent reports whether ua is a generic HTTP library/CLI default
+// that lacks researcher/CVD identification.
+func isGenericUserAgent(ua string) bool {
+	l := strings.ToLower(strings.TrimSpace(ua))
+	if l == "" {
+		return true
+	}
+	for _, prefix := range []string{"go-http-client/", "curl/", "wget/", "python-requests/", "python-urllib/", "libwww-perl/", "httpie/"} {
+		if strings.HasPrefix(l, prefix) {
+			return true
+		}
+	}
+	switch l {
+	case "mozilla/5.0", "go-http-client", "curl", "wget":
+		return true
+	}
+	return false
+}
+
+// ResolveUserAgent validates raw and guarantees an explicit, identifiable
+// User-Agent string (falling back to DefaultVDPUserAgent when raw is empty,
+// generic, or contains control characters).
+func ResolveUserAgent(raw string) string {
+	ua := strings.TrimSpace(raw)
+	if strings.ContainsFunc(ua, unicode.IsControl) {
+		log.Printf("[egress] User-Agent contains a control character; using default VDP User-Agent")
+		return DefaultVDPUserAgent
+	}
+	if isGenericUserAgent(ua) {
+		if ua != "" {
+			log.Printf("[egress] generic User-Agent %q rejected for CVD compliance; using %s", ua, DefaultVDPUserAgent)
+		}
+		return DefaultVDPUserAgent
+	}
+	return ua
+}
+
+// StrictCVDMode reports whether strict Coordinated Vulnerability Disclosure
+// guardrails are active (ARTEX_STRICT_SCOPE_COMPANY is configured, e.g.
+// "NCSC-NL", or ARTEX_CVD_STRICT is truthy). In strict CVD mode the aggressive
+// noise profile is forbidden and clamped to quiet.
+func StrictCVDMode() bool {
+	if strings.TrimSpace(os.Getenv("ARTEX_STRICT_SCOPE_COMPANY")) != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_CVD_STRICT"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
 }
 
 // ProfileByName returns the profile named by name (off, quiet, balanced or
 // aggressive, case-insensitive); ok is false for any other name, "" included.
-// Any profile other than off resolves UserAgent from ARTEX_TARGET_USER_AGENT
-// and falls back to DefaultVDPUserAgent when unset; off stays a strict
-// passthrough.
+// In strict CVD mode (ARTEX_STRICT_SCOPE_COMPANY / ARTEX_CVD_STRICT),
+// "aggressive" is rejected. Any profile other than off resolves UserAgent from
+// ARTEX_TARGET_USER_AGENT via ResolveUserAgent (guaranteeing an explicit
+// identifiable UA with no generic fallback); off stays a strict passthrough.
 func ProfileByName(name string) (p Profile, ok bool) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "off" {
 		return Profile{Name: "off"}, true
 	}
+	if name == "aggressive" && StrictCVDMode() {
+		return Profile{Name: "off"}, false
+	}
 	if p, ok = Profiles[name]; !ok {
 		return Profile{Name: "off"}, false
 	}
-	ua := strings.TrimSpace(os.Getenv("ARTEX_TARGET_USER_AGENT"))
-	if strings.ContainsFunc(ua, unicode.IsControl) {
-		log.Printf("[egress] ARTEX_TARGET_USER_AGENT contains a control character; using default VDP User-Agent")
-		ua = ""
-	}
-	if ua == "" {
-		ua = DefaultVDPUserAgent
-	}
-	p.UserAgent = ua
+	p.UserAgent = ResolveUserAgent(os.Getenv("ARTEX_TARGET_USER_AGENT"))
 	return p, true
 }
 
-// ProfileFromEnv returns the profile named by ARTEX_NOISE_PROFILE; when unset
-// or unrecognized, it falls back to the "quiet" profile for safe CVD pacing.
+// ProfileFromEnv returns the profile named by ARTEX_NOISE_PROFILE; when unset,
+// unrecognized, or forbidden in strict CVD mode (aggressive), it falls back to
+// the "quiet" profile for safe CVD pacing.
 func ProfileFromEnv() Profile {
 	name := strings.TrimSpace(os.Getenv("ARTEX_NOISE_PROFILE"))
 	if name == "" {
+		p, _ := ProfileByName("quiet")
+		return p
+	}
+	if strings.EqualFold(name, "aggressive") && StrictCVDMode() {
+		log.Printf("[egress] ARTEX_NOISE_PROFILE=%q is forbidden in strict CVD mode; forcing quiet", name)
 		p, _ := ProfileByName("quiet")
 		return p
 	}
@@ -137,7 +192,12 @@ func CurrentProfile() Profile { return Current().p }
 
 // SetProfile builds a governor for p and publishes it: new requests use it,
 // requests in flight finish on the previous one. The counters start afresh.
+// In strict CVD mode an aggressive profile is downgraded to quiet.
 func SetProfile(p Profile) *Governor {
+	if StrictCVDMode() && strings.EqualFold(strings.TrimSpace(p.Name), "aggressive") {
+		log.Printf("[egress] SetProfile(aggressive) blocked in strict CVD mode; downgrading to quiet")
+		p, _ = ProfileByName("quiet")
+	}
 	g := New(p)
 	current.Store(g)
 	log.Printf("[egress] noise profile: %s", g.p.Name)
@@ -187,8 +247,13 @@ type flight struct {
 	exp  time.Time // zero until cached
 }
 
-// New builds a Governor for p.
+// New builds a Governor for p. For any active (non-off) profile, UserAgent is
+// normalized through ResolveUserAgent so outbound traffic never falls back to a
+// generic HTTP client identifier.
 func New(p Profile) *Governor {
+	if p.RPS > 0 {
+		p.UserAgent = ResolveUserAgent(p.UserAgent)
+	}
 	return &Governor{p: p, global: make(chan struct{}, max(p.MaxGlobal, 1)), hosts: map[string]*hostState{}, flights: map[string]*flight{}}
 }
 
